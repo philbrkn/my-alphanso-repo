@@ -16,7 +16,7 @@ from .parsers import (
     get_gamma_cascade_info,
     get_tape2_coeffs,
 )
-from .sensitivity import deps_dc_electronic, link1_grid, link1_sp_grid, link3_collapse
+from .sensitivity import deps_dc_electronic, gather, link1_grid, link1_sp_grid
 from .utils import (
     get_composite_stopping,
     matdef_to_zaids,
@@ -964,11 +964,11 @@ class Transport(object):
                 return_grid_weights=True,
             )
             g1 = link1_grid(grid)
-            dsh = link3_collapse(grid, g1)
-            return {"zaid": t_data["zaid"], "ee_cs": grid["ee_cs"], "dsh": dsh * scale}
+            sens = gather(grid, g1) * scale  # labeled, carries ee_cs
+            return {"zaid": t_data["zaid"], "sens": sens}
 
         # ---- reduce: sum per target ZAID over all lines ----
-        accum = {}  # zaid -> [ee_cs, summed vector]
+        accum = {}  # zaid -> summed Sensitivity (grid check happens on each +=)
         futures = []
         with ThreadPoolExecutor() as pool:
             for e_i_pair in energies:
@@ -983,9 +983,7 @@ class Transport(object):
             if r is None:
                 continue
             zaid = r["zaid"]
-            if zaid not in accum:
-                accum[zaid] = [r["ee_cs"], np.zeros_like(r["dsh"])]
-            accum[zaid][1] += r["dsh"]
+            accum[zaid] = r["sens"] if zaid not in accum else accum[zaid] + r["sens"]
 
         # ---- package ----
         out = {}
@@ -993,9 +991,12 @@ class Transport(object):
             zaid = t_data["zaid"]
             if zaid not in accum:
                 continue
-            ee_cs, sens = accum[zaid]
+            sens = accum[zaid]
+            # Build the cross section vector on the sensitivity's own grid and
+            # verify the alignment, so S and C can never be silently permuted.
+            ee_cs = sens.grid_E
             cx = np.array([t_data["an_xs_binned"][k] for k in ee_cs])
-            out[zaid] = {"energies": ee_cs, "xs": cx, "dQ_dsigma_hat": sens}
+            out[zaid] = {"energies": ee_cs, "xs": cx, "dQ_dsigma_hat": sens.on_grid(ee_cs)}
         return out
 
     @staticmethod
@@ -1117,12 +1118,12 @@ class Transport(object):
             g1 = link1_sp_grid(grid)
             return {
                 "zaid": t_data["zaid"],
-                "ee_sp": grid["ee_sp"],
-                "d": link3_collapse(grid, g1, table="sp") * scale,
+                "sens": gather(grid, g1, table="sp") * scale,  # labeled, carries ee_sp
             }
 
-        # reduce: ONE composite vector, summed over all lines and all targets
-        ee_sp, d_comp = None, None
+        # reduce: ONE composite Sensitivity, summed over all lines and all
+        # targets (each += checks the grids match instead of assuming it).
+        comp = None
         futures = []
         with ThreadPoolExecutor() as pool:
             for e_i_pair in energies:
@@ -1136,13 +1137,12 @@ class Transport(object):
             r = future.result()
             if r is None:
                 continue
-            if d_comp is None:
-                ee_sp = r["ee_sp"]
-                d_comp = np.zeros_like(r["d"])
-            d_comp += r["d"]
+            comp = r["sens"] if comp is None else comp + r["sens"]
 
-        if d_comp is None:
+        if comp is None:
             return {}
+        ee_sp = comp.grid_E
+        d_comp = comp.on_grid(ee_sp)
         # chain to c, consistent with the pipeline's interpolation layers:
         # analytic partials on the RAW table grid, then interp onto ee_sp
         # exactly as rebin_xs(extrapolate=True) does for the values.

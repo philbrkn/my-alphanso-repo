@@ -1,4 +1,5 @@
 import logging
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -7,34 +8,135 @@ from .utils import interp_matrix
 logger = logging.getLogger(__name__)
 
 
-# (Eq. 26): dQ/dsigma on the computational grid
-def link1_grid(grid):
-    nw = grid["node_weight"]  # 0.5*(w[s-1]+w[s]) per node
+# ── Labeled sensitivity ──────────────────────────────────────────────────────
+# A sensitivity vector carries its own energy grid so it can never be silently
+# misaligned with the parameter vector (cross section σ / stopping ε) it later
+# multiplies. Every downstream op checks the
+# labels (grid_E, kind, wrt) instead of trusting that two bare arrays happen to
+# share an index order.
+@dataclass(frozen=True)
+class Sensitivity:
+    grid_E: np.ndarray  # energy nodes the values live on (the table grid)
+    values: np.ndarray  # dQ/dparameter at each node
+    kind: str = "absolute"  # "absolute" | "relative"
+    wrt: str = "sigma"  # parameter differentiated against: "sigma" | "eps"
+
+    _KINDS = ("absolute", "relative")
+    _WRTS = ("sigma", "eps")
+
+    def __post_init__(self):
+        if self.kind not in self._KINDS:
+            raise ValueError(f"kind must be one of {self._KINDS}, got {self.kind!r}")
+        if self.wrt not in self._WRTS:
+            raise ValueError(f"wrt must be one of {self._WRTS}, got {self.wrt!r}")
+        if np.shape(self.grid_E) != np.shape(self.values):
+            raise ValueError(
+                f"grid_E {np.shape(self.grid_E)} and values "
+                f"{np.shape(self.values)} must have the same shape"
+            )
+
+    def _check_compatible(self, other):
+        if not isinstance(other, Sensitivity):
+            raise TypeError(f"expected Sensitivity, got {type(other).__name__}")
+        if self.kind != other.kind or self.wrt != other.wrt:
+            raise ValueError(
+                f"cannot combine sensitivities with different labels: "
+                f"({self.kind}, {self.wrt}) vs ({other.kind}, {other.wrt})"
+            )
+        if not np.array_equal(self.grid_E, other.grid_E):
+            raise ValueError("cannot combine sensitivities on different energy grids")
+
+    def __add__(self, other):
+        # Accumulation across lines/targets: only sums vectors on the same grid.
+        self._check_compatible(other)
+        return replace(self, values=self.values + other.values)
+
+    def __radd__(self, other):
+        # Support sum([...]) / `0 + s` so reductions can seed with a scalar zero.
+        if other == 0:
+            return self
+        return self.__add__(other)
+
+    def __mul__(self, scalar):
+        # Scale by a plain number (afrac * intensity); grid and labels ride along.
+        return replace(self, values=self.values * scalar)
+
+    __rmul__ = __mul__
+
+    def on_grid(self, grid_E):
+        """Assert the values live on ``grid_E`` and return them. Call this at the
+        exact point where the values meet a parameter vector built on grid_E, so
+        the alignment is checked instead of assumed."""
+        if not np.array_equal(self.grid_E, np.asarray(grid_E)):
+            raise ValueError("sensitivity grid does not match the requested grid")
+        return self.values
+
+
+# ── Primitives ──────────────────────────────────────────────────────────────
+# The derivative is a quadrature rule: node weights w, a pointwise integrand
+# Jacobian, and gathers R.T. Each piece is named so the paper equation and the
+# code are visibly the same object.
+#
+#   node_weight  w                = grid["node_weight"]  (0.5*(w[s-1]+w[s]))
+#   [w ⊙ (1e-24 ⊘ σ_p)]           = pointwise_jac_sigma  (Eq. 26)
+#   [w ⊙ (−σ ⊘ ε_p²)]             = pointwise_jac_eps    (Eq. 38 analog)
+#   R_table.T, R_cov.T            = gather(...)           (adjoint interp)
+#
+# so, e.g.,  S = R_cov.T @ R_table.T @ [w ⊙ (−σ ⊘ ε²)]  reads as three lines:
+#     dQ = pointwise_jac_eps(grid)
+#     d  = gather(grid, dQ, table="sp")      # R_table.T @ dQ
+#     S  = gather_cov(d)                     # R_cov.T  @ d   (when defined)
+
+
+# ∂Q/∂σ integrand on the computational grid: [w ⊙ (1e-24 ⊘ σ_p)].
+def pointwise_jac_sigma(grid):
+    w = grid["node_weight"]  # 0.5*(w[s-1]+w[s]) per node
     sp = grid["sp_edge"]
-    out = np.zeros_like(nw)
-    np.divide(nw * 1e-24, sp, out=out, where=sp > 1e-30)
+    out = np.zeros_like(w)
+    np.divide(w * 1e-24, sp, out=out, where=sp > 1e-30)
     return out
 
 
-# (Eq 38 analog): dQ/d(eps_composite) at grid nodes.
-# Same node_weight as link1_grid; integrand derivative is -sigma/eps^2.
-def link1_sp_grid(grid):
-    nw = grid["node_weight"]
+# ∂Q/∂ε_composite integrand on the computational grid: [w ⊙ (−σ ⊘ ε_p²)].
+# Same node weight w; cs_edge is already cm^2, so no 1e-24 here.
+def pointwise_jac_eps(grid):
+    w = grid["node_weight"]
     sp = grid["sp_edge"]
-    cs = grid["cs_edge"]  # already cm^2, no 1e-24 here
-    out = np.zeros_like(nw)
-    np.divide(-nw * cs, sp * sp, out=out, where=sp > 1e-30)
+    cs = grid["cs_edge"]
+    out = np.zeros_like(w)
+    np.divide(-w * cs, sp * sp, out=out, where=sp > 1e-30)
     return out
 
 
-# Collapse a fine-grid sensitivity onto the table grid: the transpose of the
-# same interpolation matrix R that rebin_xs uses forward. R.T carries the
-# flat-extrapolation end nodes automatically, so there is no inside-mask drop.
-def link3_collapse(grid, dQ_grid, table="cs"):
+# Gather a fine-grid vector back onto a coarser table grid: R.T, the adjoint of
+# the interpolation matrix R that rebin_xs uses forward (table -> fine grid).
+# R.T carries the flat-extrapolation end nodes automatically, so there is no
+# inside-mask drop. Returns a labeled Sensitivity carrying the table grid, so the
+# result can never be silently misaligned with the σ/ε vector on that grid.
+def gather(grid, dQ_grid, table="cs"):
     ee = grid["ee_cs"] if table == "cs" else grid["ee_sp"]
-    E = grid["e_grid"]
-    R = interp_matrix(ee, E, extrapolate=True)  # table -> fine grid
-    return R.T @ dQ_grid  # fine grid -> table (adjoint of the forward interp)
+    R = interp_matrix(ee, grid["e_grid"], extrapolate=True)  # table -> fine grid
+    values = R.T @ dQ_grid  # fine grid -> table
+    return Sensitivity(
+        grid_E=np.asarray(ee),
+        values=values,
+        kind="absolute",
+        wrt="sigma" if table == "cs" else "eps",
+    )
+
+
+# ── Thin wrappers (kept so existing call sites don't break) ──────────────────
+def link1_grid(grid):
+    return pointwise_jac_sigma(grid)
+
+
+def link1_sp_grid(grid):
+    return pointwise_jac_eps(grid)
+
+
+# Bare-array collapse for callers that predate the labeled Sensitivity object.
+def link3_collapse(grid, dQ_grid, table="cs"):
+    return gather(grid, dQ_grid, table=table).values
 
 
 S4C_TO_PHYS = 1e-21  # matches get_sources_stopping_power: dcx/1e15/1e6
