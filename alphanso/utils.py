@@ -6,6 +6,7 @@ from typing import List, Tuple
 
 import numpy as np
 from scipy.interpolate import interp1d
+from scipy.sparse import csr_matrix
 
 from .atomic_data_loader import (
     get_atomic_mass,
@@ -83,21 +84,85 @@ def matdef_to_zaids(matdef_input):
     return mass_fractions, atom_fractions
 
 
+def interp_matrix(table_E, grid_E, extrapolate=True):
+    """Sparse linear-interpolation matrix ``R`` mapping a coarse *table* grid
+    onto a fine *grid*.
+
+    ``R`` has shape ``(len(grid_E), len(table_E))`` and is the single object
+    ``R`` cited in the paper. It is used both ways:
+
+        forward:    values_grid = R @ values_table
+        transpose:  dQ_dtable   = R.T @ dQ_grid
+
+    so ``rebin_xs`` (forward interpolation of values) and the adjoint collapse
+    of a fine-grid sensitivity back onto the table grid (``link3_collapse``) are
+    provably consistent -- they are the same operator and its transpose.
+
+    Args:
+        table_E: 1-D array of table (coarse) grid energies. Must be strictly
+            increasing.
+        grid_E: 1-D array of fine grid energies to interpolate onto.
+        extrapolate: If True, flat (clamped) extrapolation outside the table
+            range -- points below ``table_E[0]`` map fully onto the first node
+            and points above ``table_E[-1]`` onto the last, exactly matching
+            ``np.interp`` with ``left=table[0]`` / ``right=table[-1]``. Under
+            transpose this is what carries the flat-extrapolation end nodes
+            (no ``inside``-mask drop). If False, zero fill outside the range.
+
+    Returns:
+        scipy.sparse.csr_matrix of shape ``(len(grid_E), len(table_E))``.
+    """
+    table_E = np.asarray(table_E, dtype=float)
+    grid_E = np.asarray(grid_E, dtype=float)
+    n_grid = grid_E.size
+    n_table = table_E.size
+
+    if n_table == 0:
+        return csr_matrix((n_grid, 0))
+
+    if n_table == 1:
+        rows = np.arange(n_grid)
+        cols = np.zeros(n_grid, dtype=int)
+        if extrapolate:
+            data = np.ones(n_grid)
+        else:
+            data = (grid_E == table_E[0]).astype(float)
+        return csr_matrix((data, (rows, cols)), shape=(n_grid, 1))
+
+    # interval p such that table_E[p] <= x < table_E[p+1] (clamped to a valid
+    # interval so the end points and out-of-range points still index a segment)
+    p = np.clip(np.searchsorted(table_E, grid_E, side="right") - 1, 0, n_table - 2)
+    dE = table_E[p + 1] - table_E[p]
+    t = (grid_E - table_E[p]) / dE  # fractional position within interval p
+    w_lo = 1.0 - t
+    w_hi = t
+
+    below = grid_E < table_E[0]
+    above = grid_E > table_E[-1]
+    if extrapolate:
+        # clamp fully onto the nearest end node (flat extrapolation)
+        w_lo[below], w_hi[below] = 1.0, 0.0
+        w_lo[above], w_hi[above] = 0.0, 1.0
+    else:
+        # zero fill outside the table range
+        w_lo[below | above] = 0.0
+        w_hi[below | above] = 0.0
+
+    rows = np.concatenate([np.arange(n_grid), np.arange(n_grid)])
+    cols = np.concatenate([p, p + 1])
+    data = np.concatenate([w_lo, w_hi])
+    return csr_matrix((data, (rows, cols)), shape=(n_grid, n_table))
+
+
 def rebin_xs(xs_dict, ebins, extrapolate=False):
     """Rebin a cross section dictionary to a new energy grid via linear interpolation."""
     energies = np.array(sorted(xs_dict.keys()))
     cross_sections = np.array([xs_dict[e] for e in energies])
 
-    if extrapolate:
-        fill_left = cross_sections[0]
-        fill_right = cross_sections[-1]
-    else:
-        fill_left = 0
-        fill_right = 0
-
-    interpolated_cross_sections = np.interp(
-        ebins, energies, cross_sections, left=fill_left, right=fill_right
-    )
+    # forward map: values_grid = R @ values_table (same R whose transpose the
+    # sensitivity collapse uses, see interp_matrix / link3_collapse)
+    R = interp_matrix(energies, np.asarray(ebins, dtype=float), extrapolate=extrapolate)
+    interpolated_cross_sections = R @ cross_sections
 
     new_xs_dict = dict(zip(ebins, interpolated_cross_sections))
 

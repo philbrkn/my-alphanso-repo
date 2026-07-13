@@ -2,6 +2,8 @@ import logging
 
 import numpy as np
 
+from .utils import interp_matrix
+
 logger = logging.getLogger(__name__)
 
 
@@ -25,19 +27,14 @@ def link1_sp_grid(grid):
     return out
 
 
-# generalize the collapse to either table (backwards compatible)
+# Collapse a fine-grid sensitivity onto the table grid: the transpose of the
+# same interpolation matrix R that rebin_xs uses forward. R.T carries the
+# flat-extrapolation end nodes automatically, so there is no inside-mask drop.
 def link3_collapse(grid, dQ_grid, table="cs"):
     ee = grid["ee_cs"] if table == "cs" else grid["ee_sp"]
-    ref = grid["cx_cs"] if table == "cs" else grid["sp_vals"]
-    out = np.zeros_like(ref)
     E = grid["e_grid"]
-    inside = (E >= ee[0]) & (E <= ee[-1])
-    Em, g1 = E[inside], dQ_grid[inside]
-    p = np.clip(np.searchsorted(ee, Em, "right") - 1, 0, len(ee) - 2)
-    d = ee[p + 1] - ee[p]
-    np.add.at(out, p, g1 * (ee[p + 1] - Em) / d)
-    np.add.at(out, p + 1, g1 * (Em - ee[p]) / d)
-    return out
+    R = interp_matrix(ee, E, extrapolate=True)  # table -> fine grid
+    return R.T @ dQ_grid  # fine grid -> table (adjoint of the forward interp)
 
 
 S4C_TO_PHYS = 1e-21  # matches get_sources_stopping_power: dcx/1e15/1e6
