@@ -2,17 +2,18 @@
 Miscellaneous utility functions for ALPHANSO.
 """
 
-import numpy as np
 from typing import List, Tuple
+
+import numpy as np
 from scipy.interpolate import interp1d
 
-from .parsers import get_stopping_power
 from .atomic_data_loader import (
     get_atomic_mass,
-    get_natural_abundance,
     get_atomic_number,
-    get_natural_isotopes
+    get_natural_abundance,
+    get_natural_isotopes,
 )
+from .parsers import get_stopping_power
 
 
 def matdef_to_zaids(matdef_input):
@@ -30,7 +31,7 @@ def matdef_to_zaids(matdef_input):
     zaid_fractions = {}
     for key, value in matdef_input.items():
         if isinstance(key, str):
-            parts = key.split('-')
+            parts = key.split("-")
             z = get_atomic_number(parts[0])
             if z is not None:
                 if len(parts) == 2:
@@ -55,7 +56,9 @@ def matdef_to_zaids(matdef_input):
                     for iso_zaid in natural_isos:
                         abundance = get_natural_abundance(iso_zaid)
                         if abundance and abundance > 0:
-                            mass_fractions[iso_zaid] = value * (abundance / total_abundance)
+                            mass_fractions[iso_zaid] = value * (
+                                abundance / total_abundance
+                            )
         else:
             mass_fractions[zaid] = value
 
@@ -93,14 +96,17 @@ def rebin_xs(xs_dict, ebins, extrapolate=False):
         fill_right = 0
 
     interpolated_cross_sections = np.interp(
-        ebins, energies, cross_sections, left=fill_left, right=fill_right)
+        ebins, energies, cross_sections, left=fill_left, right=fill_right
+    )
 
     new_xs_dict = dict(zip(ebins, interpolated_cross_sections))
 
     return new_xs_dict
 
 
-def get_composite_stopping(mass_fractions, data_dir=None):
+def get_composite_stopping(
+    mass_fractions, data_dir=None, coefs_override=None, elem=None
+):
     """Calculate composite stopping power via Bragg-Kleeman weighting.
 
     Args:
@@ -128,7 +134,10 @@ def get_composite_stopping(mass_fractions, data_dir=None):
     all_energies = set()
 
     for zaid, afrac in atom_fractions.items():
-        stopping_data = get_stopping_power(zaid, data_dir)
+        if coefs_override is not None and zaid // 1000 == elem:
+            stopping_data = get_stopping_power(zaid, data_dir, coefs_override)
+        else:
+            stopping_data = get_stopping_power(zaid, data_dir)
         if stopping_data is not None:
             stopping_data_dict[zaid] = (stopping_data, afrac)
             all_energies.update(stopping_data.keys())
@@ -159,8 +168,7 @@ def get_composite_stopping(mass_fractions, data_dir=None):
 
 
 def rebin_endf_spectrum(
-    endf_spectrum: List[Tuple[float, float]],
-    neutron_energy_bins: np.ndarray
+    endf_spectrum: List[Tuple[float, float]], neutron_energy_bins: np.ndarray
 ) -> np.ndarray:
     """
     Rebin ENDF group integrals spectrum to neutron energy bins.
@@ -190,9 +198,9 @@ def rebin_endf_spectrum(
     interp_func = interp1d(
         endf_energies,
         endf_intensities,
-        kind='linear',
+        kind="linear",
         bounds_error=False,
-        fill_value=0.0
+        fill_value=0.0,
     )
 
     for n in range(nng):

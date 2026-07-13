@@ -1,22 +1,28 @@
 import logging
-import numpy as np
-import math
-import os
-from concurrent.futures import ThreadPoolExecutor
-from scipy.interpolate import interp1d
-from scipy.special import erf
 from collections import defaultdict
-from .constants import AVOGADRO_NUM, ANEUT_MASS, ALPH_MASS
+from concurrent.futures import ThreadPoolExecutor
+
+import numpy as np
+from scipy.special import erf
+
 from .atomic_data_loader import atomic_data
+from .constants import ALPH_MASS, ANEUT_MASS, AVOGADRO_NUM
+from .data_manager import ensure_data
+from .output_files import normalize_results_payload, write_results_yaml
 from .parsers import (
     get_an_xs,
     get_branching_info,
     get_decay_spectrum,
-    get_stopping_power,
-    get_gamma_cascade_info)
-from .data_manager import ensure_data
-from .output_files import normalize_results_payload, write_results_yaml
-from .utils import rebin_xs, get_composite_stopping, matdef_to_zaids, rebin_endf_spectrum
+    get_gamma_cascade_info,
+    get_tape2_coeffs,
+)
+from .sensitivity import deps_dc_electronic, link1_grid, link1_sp_grid, link3_collapse
+from .utils import (
+    get_composite_stopping,
+    matdef_to_zaids,
+    rebin_endf_spectrum,
+    rebin_xs,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -39,9 +45,13 @@ def _build_range_table(energies, stops):
 
 def _reverse_spectrum_results(results: dict) -> dict:
     """Reverse spectrum arrays to output in increasing energy order."""
-    spectrum_keys = ['an_spectrum', 'sf_spectrum', 'combined_spectrum',
-                     'an_spectrum_absolute']
-    bin_keys = ['neutron_energy_bins', 'spectrum_energy_bins']
+    spectrum_keys = [
+        "an_spectrum",
+        "sf_spectrum",
+        "combined_spectrum",
+        "an_spectrum_absolute",
+    ]
+    bin_keys = ["neutron_energy_bins", "spectrum_energy_bins"]
 
     for key in spectrum_keys:
         if key in results and results[key] is not None:
@@ -51,10 +61,9 @@ def _reverse_spectrum_results(results: dict) -> dict:
         if key in results and results[key] is not None:
             results[key] = results[key][::-1]
 
-    if 'spectrum_layers' in results and results['spectrum_layers'] is not None:
-        results['spectrum_layers'] = [
-            s[::-1] if s is not None else None
-            for s in results['spectrum_layers']
+    if "spectrum_layers" in results and results["spectrum_layers"] is not None:
+        results["spectrum_layers"] = [
+            s[::-1] if s is not None else None for s in results["spectrum_layers"]
         ]
 
     return results
@@ -62,10 +71,7 @@ def _reverse_spectrum_results(results: dict) -> dict:
 
 def _gamma_line_pairs(line_items) -> list:
     """Convert gamma line pairs to built-in list pairs."""
-    return [
-        [float(energy), float(intensity)]
-        for energy, intensity in line_items
-    ]
+    return [[float(energy), float(intensity)] for energy, intensity in line_items]
 
 
 class Transport(object):
@@ -87,23 +93,28 @@ class Transport(object):
         ensure_data()
 
         # Convert neutron_energy_bins shorthand [start, stop, num_points] to full array
-        if 'neutron_energy_bins' in config and isinstance(
-                config['neutron_energy_bins'], list) and len(
-                config['neutron_energy_bins']) == 3:
-            config['neutron_energy_bins'] = np.linspace(
-                config['neutron_energy_bins'][0],
-                config['neutron_energy_bins'][1],
-                int(config['neutron_energy_bins'][2]))
+        if (
+            "neutron_energy_bins" in config
+            and isinstance(config["neutron_energy_bins"], list)
+            and len(config["neutron_energy_bins"]) == 3
+        ):
+            config["neutron_energy_bins"] = np.linspace(
+                config["neutron_energy_bins"][0],
+                config["neutron_energy_bins"][1],
+                int(config["neutron_energy_bins"][2]),
+            )
 
-        calc_type = config.get('calc_type')
+        calc_type = config.get("calc_type")
 
-        if calc_type == 'beam':
+        if calc_type == "beam":
             results = _reverse_spectrum_results(Transport._calculate_beam(config))
-        elif calc_type == 'homogeneous':
-            results = _reverse_spectrum_results(Transport._calculate_homogeneous(config))
-        elif calc_type == 'interface':
+        elif calc_type == "homogeneous":
+            results = _reverse_spectrum_results(
+                Transport._calculate_homogeneous(config)
+            )
+        elif calc_type == "interface":
             results = _reverse_spectrum_results(Transport._calculate_interface(config))
-        elif calc_type == 'sandwich':
+        elif calc_type == "sandwich":
             results = _reverse_spectrum_results(Transport._calculate_sandwich(config))
         else:
             raise ValueError(f"Unknown calculation type: {calc_type}")
@@ -111,8 +122,8 @@ class Transport(object):
         results = normalize_results_payload(results)
 
         # Save results to files if output_dir is specified
-        output_dir = config.get('output_dir')
-        save_data_files = config.get('save_data_files', True)
+        output_dir = config.get("output_dir")
+        save_data_files = config.get("save_data_files", True)
         if output_dir and save_data_files:
             write_results_yaml(results, output_dir)
 
@@ -146,29 +157,31 @@ class Transport(object):
             ValueError: If neither 'beam_energy' nor 'beam_intensities' is specified
         """
 
-        matdef = config['matdef']
+        matdef = config["matdef"]
 
-        num_alpha_groups = config.get('num_alpha_groups')
-        min_alpha_energy = config.get('min_alpha_energy')
-        max_alpha_energy = config.get('max_alpha_energy')
-        neutron_energy_bins = config.get('neutron_energy_bins')
-        an_xs_data_dir = config.get('an_xs_data_dir')
-        stopping_power_data_dir = config.get('stopping_power_data_dir')
+        num_alpha_groups = config.get("num_alpha_groups")
+        min_alpha_energy = config.get("min_alpha_energy")
+        max_alpha_energy = config.get("max_alpha_energy")
+        neutron_energy_bins = config.get("neutron_energy_bins")
+        an_xs_data_dir = config.get("an_xs_data_dir")
+        stopping_power_data_dir = config.get("stopping_power_data_dir")
 
-        calculate_gammas = config.get('calculate_gammas', True)
-        gamma_data_dir = config.get('gamma_data_dir')
+        calculate_gammas = config.get("calculate_gammas", True)
+        gamma_data_dir = config.get("gamma_data_dir")
 
-        if 'beam_intensities' in config:
-            energies = config['beam_intensities']
-        elif 'beam_energy' in config:
-            beam_energy = config['beam_energy']
+        if "beam_intensities" in config:
+            energies = config["beam_intensities"]
+        elif "beam_energy" in config:
+            beam_energy = config["beam_energy"]
             energies = [[beam_energy, 1.0]]
         else:
             raise ValueError(
-                "Beam calculation must specify either 'beam_energy' or 'beam_intensities'")
+                "Beam calculation must specify either 'beam_energy' or 'beam_intensities'"
+            )
 
         beam_results = Transport.beam_problem(
-            energies, matdef,
+            energies,
+            matdef,
             data_dir=None,
             num_alpha_groups=num_alpha_groups,
             min_alpha_energy=min_alpha_energy,
@@ -177,27 +190,49 @@ class Transport(object):
             an_xs_data_dir=an_xs_data_dir,
             stopping_power_data_dir=stopping_power_data_dir,
             calculate_gammas=calculate_gammas,
-            gamma_data_dir=gamma_data_dir
+            gamma_data_dir=gamma_data_dir,
         )
+        sens = Transport.beam_problem_xs_sensitivity(
+            energies,
+            matdef,
+            data_dir=None,
+            num_alpha_groups=num_alpha_groups,
+            min_alpha_energy=min_alpha_energy,
+            max_alpha_energy=max_alpha_energy,
+            neutron_energy_bins=neutron_energy_bins,
+            an_xs_data_dir=an_xs_data_dir,
+            stopping_power_data_dir=stopping_power_data_dir,
+        )
+        for zaid, d in sens.items():
+            for p, (E, xs, dQ) in enumerate(
+                zip(d["energies"], d["xs"], d["dQ_dsigma_hat"])
+            ):
+                if dQ != 0:
+                    print(zaid, p, E, xs, dQ)
 
-        p_total = beam_results['neutron_yield']
-        total_spectrum = beam_results['neutron_spectrum']
-        neutron_energy_bins = beam_results['neutron_energy_bins']
+        p_total = beam_results["neutron_yield"]
+        total_spectrum = beam_results["neutron_spectrum"]
+        neutron_energy_bins = beam_results["neutron_energy_bins"]
 
         results = {
-            'an_yield': float(p_total),
-            'neutron_energy_bins': neutron_energy_bins.tolist() if neutron_energy_bins is not None else None
+            "an_yield": float(p_total),
+            "neutron_energy_bins": neutron_energy_bins.tolist()
+            if neutron_energy_bins is not None
+            else None,
         }
 
         if total_spectrum is not None:
-            results['an_spectrum'] = total_spectrum.tolist()
-            results['an_spectrum_absolute'] = (total_spectrum * p_total).tolist()
-            results['spectrum_energy_bins'] = neutron_energy_bins.tolist(
-            ) if neutron_energy_bins is not None else None
+            results["an_spectrum"] = total_spectrum.tolist()
+            results["an_spectrum_absolute"] = (total_spectrum * p_total).tolist()
+            results["spectrum_energy_bins"] = (
+                neutron_energy_bins.tolist()
+                if neutron_energy_bins is not None
+                else None
+            )
 
-        if calculate_gammas and 'gamma_yield' in beam_results:
-            results['gamma_yield'] = float(beam_results['gamma_yield'])
-            results['gamma_lines'] = beam_results['gamma_lines']
+        if calculate_gammas and "gamma_yield" in beam_results:
+            results["gamma_yield"] = float(beam_results["gamma_yield"])
+            results["gamma_lines"] = beam_results["gamma_lines"]
 
         return results
 
@@ -222,18 +257,18 @@ class Transport(object):
                 - sf_contributors: list - SF nuclide information (if any)
         """
 
-        matdef = config['matdef']
+        matdef = config["matdef"]
 
-        num_alpha_groups = config.get('num_alpha_groups')
-        min_alpha_energy = config.get('min_alpha_energy')
-        max_alpha_energy = config.get('max_alpha_energy')
-        neutron_energy_bins = config.get('neutron_energy_bins')
-        an_xs_data_dir = config.get('an_xs_data_dir')
-        stopping_power_data_dir = config.get('stopping_power_data_dir')
-        decay_data_dir = config.get('decay_data_dir')
+        num_alpha_groups = config.get("num_alpha_groups")
+        min_alpha_energy = config.get("min_alpha_energy")
+        max_alpha_energy = config.get("max_alpha_energy")
+        neutron_energy_bins = config.get("neutron_energy_bins")
+        an_xs_data_dir = config.get("an_xs_data_dir")
+        stopping_power_data_dir = config.get("stopping_power_data_dir")
+        decay_data_dir = config.get("decay_data_dir")
 
-        calculate_gammas = config.get('calculate_gammas', True)
-        gamma_data_dir = config.get('gamma_data_dir')
+        calculate_gammas = config.get("calculate_gammas", True)
+        gamma_data_dir = config.get("gamma_data_dir")
 
         result = Transport.homogeneous_problem(
             matdef,
@@ -246,24 +281,27 @@ class Transport(object):
             stopping_power_data_dir=stopping_power_data_dir,
             decay_data_dir=decay_data_dir,
             calculate_gammas=calculate_gammas,
-            gamma_data_dir=gamma_data_dir
+            gamma_data_dir=gamma_data_dir,
         )
 
         return result
 
     @staticmethod
     def _integrate_over_ebins(
-            e_alpha,
-            neutron_energy_bins,
-            an_xs,
-            stopping_power,
-            branching_ratios,
-            energy_levels,
-            q_value,
-            product_mass,
-            target_mass_amu,
-            ep_branching,
-            gamma_cascades=None):
+        e_alpha,
+        neutron_energy_bins,
+        an_xs,
+        stopping_power,
+        branching_ratios,
+        energy_levels,
+        q_value,
+        product_mass,
+        target_mass_amu,
+        ep_branching,
+        gamma_cascades=None,
+        quadrature: str = "trapezoid",
+        return_grid_weights=False,
+    ):
         """
         Calculate neutron yield and energy spectrum from alpha slowing down in target.
 
@@ -283,6 +321,24 @@ class Transport(object):
         Returns:
             tuple - (an_yield: float, spectrum: ndarray, gamma_yield: float, gamma_lines: list)
         """
+        if return_grid_weights and quadrature != "trapezoid":
+            raise ValueError("return_grid_weights requires quadrature='trapezoid'")
+
+        # helper so every early return is shape-correct
+        def _empty_grid():
+            # node-length weights, all zero
+            return {
+                "e_grid": e_grid,
+                "node_weight": np.zeros(e_grid.size),  # already 0.5*(w[m-1]+w[m]) form
+                "sp_edge": None,
+                "ee_cs": ee_cs,
+                "cx_cs": cx_cs,
+            }
+
+        def _pack(yld, spec, gy, gl, grid=None):
+            if return_grid_weights:
+                return yld, spec, gy, gl, grid
+            return yld, spec, gy, gl
 
         nng = len(neutron_energy_bins) - 1
         spectrum = np.zeros(nng)
@@ -303,28 +359,53 @@ class Transport(object):
         ee_sp = ee_sp[sort_idx_sp]
         sp_vals = sp_vals[sort_idx_sp]
 
-        cs_cm2_grid = np.interp(
-            e_alpha_steps,
-            ee_cs,
-            cx_cs,
-            left=0.0,
-            right=0.0) * 1e-24
-        sp_grid = np.interp(e_alpha_steps, ee_sp, sp_vals, left=0.0, right=0.0)
+        if quadrature == "trapezoid":
+            # Evaluate the integrand sigma/epsilon at the slice edges, then average
+            # the two edge values per slice.
+            cs_edge = np.interp(e_grid, ee_cs, cx_cs, left=0.0, right=0.0) * 1e-24
+            sp_edge = np.interp(e_grid, ee_sp, sp_vals, left=0.0, right=0.0)
+            g_edge = np.zeros_like(e_grid)
+            np.divide(cs_edge, sp_edge, out=g_edge, where=sp_edge > 1e-30)
+            # trapezoid value on each slice
+            prob_grid = 0.5 * (g_edge[:-1] + g_edge[1:])
+            # valid_mask = prob_grid > -10000000
+            valid_mask = prob_grid > 0
 
-        valid_mask = (sp_grid > 1e-30) & (cs_cm2_grid > 0)
+            if not np.any(valid_mask):
+                return _pack(
+                    0.0,
+                    spectrum,
+                    0.0,
+                    [],
+                    _empty_grid() if return_grid_weights else None,
+                )
 
-        if not np.any(valid_mask):
-            return 0.0, spectrum, 0.0, []
+            e_steps_valid = e_alpha_steps[valid_mask]
+            de_valid = de[valid_mask]
+            prob_steps = prob_grid[valid_mask]
+        else:
+            # using midpoint rule
+            cs_cm2_grid = (
+                np.interp(e_alpha_steps, ee_cs, cx_cs, left=0.0, right=0.0) * 1e-24
+            )
+            sp_grid = np.interp(e_alpha_steps, ee_sp, sp_vals, left=0.0, right=0.0)
+            valid_mask = (sp_grid > 1e-30) & (cs_cm2_grid > 0)
 
-        e_steps_valid = e_alpha_steps[valid_mask]
-        de_valid = de[valid_mask]
-        prob_steps = cs_cm2_grid[valid_mask] / sp_grid[valid_mask]
+            if not np.any(valid_mask):
+                return _pack(
+                    0.0,
+                    spectrum,
+                    0.0,
+                    [],
+                    _empty_grid() if return_grid_weights else None,
+                )
+
+            e_steps_valid = e_alpha_steps[valid_mask]
+            de_valid = de[valid_mask]
+            prob_steps = cs_cm2_grid[valid_mask] / sp_grid[valid_mask]
 
         if branching_ratios and energy_levels:
-            idx = np.searchsorted(
-                ep_branching,
-                e_steps_valid,
-                side='right') - 1
+            idx = np.searchsorted(ep_branching, e_steps_valid, side="right") - 1
             idx = np.clip(idx, 0, len(ep_branching) - 1)
 
             num_levels = len(energy_levels)
@@ -346,22 +427,21 @@ class Transport(object):
         E_level = np.array(energy_levels)[np.newaxis, :]
         Q_level = q_value - E_level
 
-        Threshold = np.where(Q_level < 0, -
-                             Q_level *
-                             (ANEUT_MASS +
-                              product_mass) /
-                             (ANEUT_MASS +
-                              product_mass -
-                              ALPH_MASS), 0.0)
+        Threshold = np.where(
+            Q_level < 0,
+            -Q_level
+            * (ANEUT_MASS + product_mass)
+            / (ANEUT_MASS + product_mass - ALPH_MASS),
+            0.0,
+        )
 
         kinematics_mask = (E_alpha >= Threshold) & (br_matrix > 0)
 
-        term1 = np.sqrt(ALPH_MASS * ANEUT_MASS * E_alpha) / \
-            (ANEUT_MASS + product_mass)
-        term2 = (ALPH_MASS * ANEUT_MASS * E_alpha) / \
-            ((ANEUT_MASS + product_mass) ** 2)
-        term3 = (product_mass * E_alpha + product_mass * Q_level -
-                 ALPH_MASS * E_alpha) / (ANEUT_MASS + product_mass)
+        term1 = np.sqrt(ALPH_MASS * ANEUT_MASS * E_alpha) / (ANEUT_MASS + product_mass)
+        term2 = (ALPH_MASS * ANEUT_MASS * E_alpha) / ((ANEUT_MASS + product_mass) ** 2)
+        term3 = (
+            product_mass * E_alpha + product_mass * Q_level - ALPH_MASS * E_alpha
+        ) / (ANEUT_MASS + product_mass)
         sqrt_arg = term2 + term3
 
         valid_physics = (sqrt_arg >= 0) & kinematics_mask
@@ -377,16 +457,17 @@ class Transport(object):
         senmin = np.where(cond_e90, term1 - sqrt_val, -term1 + sqrt_val)
         enmin = senmin * senmin
 
-        valid_physics &= (enmax > enmin)
+        valid_physics &= enmax > enmin
 
-        yield_matrix = prob_steps[:, np.newaxis] * \
-            br_matrix * de_valid[:, np.newaxis]
+        yield_matrix = prob_steps[:, np.newaxis] * br_matrix * de_valid[:, np.newaxis]
 
         width_matrix = enmax - enmin
         width_matrix[width_matrix <= 0] = 1e-30
 
         if not np.any(valid_physics):
-            return 0.0, spectrum, 0.0, []
+            return _pack(
+                0.0, spectrum, 0.0, [], _empty_grid() if return_grid_weights else None
+            )
 
         y_flat = yield_matrix[valid_physics]
         w_flat = width_matrix[valid_physics]
@@ -397,7 +478,9 @@ class Transport(object):
         b_lo = np.minimum(bin_edges[:-1], bin_edges[1:])
         b_hi = np.maximum(bin_edges[:-1], bin_edges[1:])
 
-        spectrum = _accumulate_spectrum(b_lo, b_hi, y_flat, w_flat, enmin_flat, enmax_flat)
+        spectrum = _accumulate_spectrum(
+            b_lo, b_hi, y_flat, w_flat, enmin_flat, enmax_flat
+        )
 
         if gamma_cascades is not None:
             gamma_yield, gamma_lines = Transport._calculate_gamma_spectrum(
@@ -409,8 +492,31 @@ class Transport(object):
         else:
             gamma_yield, gamma_lines = 0.0, []
 
-        return (np.sum(spectrum), spectrum,
-                gamma_yield, gamma_lines)
+        grid = None
+        if return_grid_weights:
+            # branching weight per Valid slice, summed over open levels
+            w_valid = (br_matrix * valid_physics).sum(axis=1)  # len n_valid
+            w_slice = np.zeros(e_grid.size - 1)  # full slice length
+            w_slice[valid_mask] = w_valid * de[valid_mask]  # fold dea in
+
+            # scatter slice weights onto NODES here, so the dict carries ONE
+            # node-length array the consumer cannot misalign (fixes bug 3)
+            node_weight = np.zeros(e_grid.size)
+            node_weight[:-1] += 0.5 * w_slice
+            node_weight[1:] += 0.5 * w_slice
+
+            grid = {
+                "e_grid": e_grid,
+                "node_weight": node_weight,
+                "sp_edge": sp_edge,
+                "cs_edge": cs_edge,  # sigma at nodes, cm^2 (1e-24 already applied)
+                "ee_cs": ee_cs,
+                "cx_cs": cx_cs,
+                "ee_sp": ee_sp,  # binned stopping table energies (= ebins, sorted)
+                "sp_vals": sp_vals,
+            }
+
+        return _pack(np.sum(spectrum), spectrum, gamma_yield, gamma_lines, grid)
 
     @staticmethod
     def _calculate_gamma_spectrum(
@@ -460,42 +566,48 @@ class Transport(object):
 
         level_populations = np.zeros(num_levels)
         for level_idx in range(num_levels):
-            level_mask = valid_physics[:, level_idx] if level_idx < valid_physics.shape[1] else np.zeros(
-                valid_physics.shape[0], dtype=bool)
+            level_mask = (
+                valid_physics[:, level_idx]
+                if level_idx < valid_physics.shape[1]
+                else np.zeros(valid_physics.shape[0], dtype=bool)
+            )
             if np.any(level_mask):
                 level_populations[level_idx] = np.sum(
-                    yield_matrix[level_mask, level_idx])
+                    yield_matrix[level_mask, level_idx]
+                )
 
         active_populations = level_populations.copy()
-        
+
         for _ in range(num_levels + 1):
             new_populations = np.zeros(num_levels)
             any_moved = False
-            
+
             for level_idx in range(1, num_levels):
                 pop = active_populations[level_idx]
                 if pop <= 0:
                     continue
-                    
+
                 if level_idx not in gamma_cascades:
                     energy = energy_levels[level_idx]
                     if energy > 0:
                         gamma_lines_dict[round(energy, 6)] += pop
                     any_moved = True
                     continue
-                
+
                 transitions = gamma_cascades[level_idx]
                 for final_idx, gamma_energy, transition_prob in transitions:
                     if transition_prob <= 0:
                         continue
-                        
+
                     if gamma_energy > 0:
-                        gamma_lines_dict[round(gamma_energy, 6)] += pop * transition_prob
-                    
+                        gamma_lines_dict[round(gamma_energy, 6)] += (
+                            pop * transition_prob
+                        )
+
                     if final_idx > 0:
                         new_populations[final_idx] += pop * transition_prob
                     any_moved = True
-            
+
             active_populations = new_populations
             if not any_moved or np.sum(active_populations) <= 0:
                 break
@@ -507,17 +619,18 @@ class Transport(object):
 
     @staticmethod
     def beam_problem(
-            energies,
-            matdef,
-            data_dir=None,
-            num_alpha_groups=None,
-            min_alpha_energy=None,
-            max_alpha_energy=None,
-            neutron_energy_bins=None,
-            an_xs_data_dir=None,
-            stopping_power_data_dir=None,
-            calculate_gammas=False,
-            gamma_data_dir=None):
+        energies,
+        matdef,
+        data_dir=None,
+        num_alpha_groups=None,
+        min_alpha_energy=None,
+        max_alpha_energy=None,
+        neutron_energy_bins=None,
+        an_xs_data_dir=None,
+        stopping_power_data_dir=None,
+        calculate_gammas=False,
+        gamma_data_dir=None,
+    ):
         """
         Calculate neutron production from alpha beam incident on thick target.
 
@@ -555,12 +668,17 @@ class Transport(object):
 
         mass_fractions, atom_fractions = matdef_to_zaids(matdef)
 
-        stopping_data_source = stopping_power_data_dir if stopping_power_data_dir is not None else data_dir
-        an_xs_data_source = an_xs_data_dir if an_xs_data_dir is not None else data_dir
-        gamma_data_source = gamma_data_dir if gamma_data_dir is not None else an_xs_data_source
+        # print("mass fractions and atom fractions", mass_fractions, atom_fractions)
 
-        stopping_power = get_composite_stopping(
-            mass_fractions, stopping_data_source)
+        stopping_data_source = (
+            stopping_power_data_dir if stopping_power_data_dir is not None else data_dir
+        )
+        an_xs_data_source = an_xs_data_dir if an_xs_data_dir is not None else data_dir
+        gamma_data_source = (
+            gamma_data_dir if gamma_data_dir is not None else an_xs_data_source
+        )
+
+        stopping_power = get_composite_stopping(mass_fractions, stopping_data_source)
         stopping_binned = rebin_xs(stopping_power, ebins, extrapolate=True)
 
         total_spectrum = np.zeros(len(neutron_energy_bins) - 1)
@@ -581,7 +699,8 @@ class Transport(object):
             target_mass_amu = atomic_data.get_atomic_mass(zaid)
             if target_mass_amu is None:
                 logger.warning(
-                    f"Target mass not found for ZAID {zaid}. Skipping this target.")
+                    f"Target mass not found for ZAID {zaid}. Skipping this target."
+                )
                 continue
 
             z = zaid // 1000
@@ -590,15 +709,22 @@ class Transport(object):
             product_mass = atomic_data.get_atomic_mass(product_zaid)
             if product_mass is None:
                 logger.warning(
-                    f"Product mass not found for ZAID {product_zaid}. Skipping this target.")
+                    f"Product mass not found for ZAID {product_zaid}. Skipping this target."
+                )
                 continue
 
             q_value, level_energies, branching_data = get_branching_info(
-                zaid, an_xs_data_source)
-            if q_value is None or level_energies is None or branching_data is None or len(
-                    level_energies) == 0:
+                zaid, an_xs_data_source
+            )
+            if (
+                q_value is None
+                or level_energies is None
+                or branching_data is None
+                or len(level_energies) == 0
+            ):
                 logger.warning(
-                    f"No branching data available for target ZAID {zaid}. Skipping this target.")
+                    f"No branching data available for target ZAID {zaid}. Skipping this target."
+                )
                 continue
 
             gamma_cascades = None
@@ -606,43 +732,49 @@ class Transport(object):
                 gamma_cascades = get_gamma_cascade_info(
                     product_zaid,
                     data_dir=gamma_data_source,
-                    level_energies=level_energies
+                    level_energies=level_energies,
                 )
 
-            target_data_list.append({
-                'zaid': zaid,
-                'afrac': afrac,
-                'an_xs_binned': an_xs_binned,
-                'target_mass_amu': target_mass_amu,
-                'product_mass': product_mass,
-                'q_value': q_value,
-                'level_energies': level_energies,
-                'branching_data': branching_data,
-                'energy_keys': sorted(branching_data.keys()),
-                'gamma_cascades': gamma_cascades
-            })
+            target_data_list.append(
+                {
+                    "zaid": zaid,
+                    "afrac": afrac,
+                    "an_xs_binned": an_xs_binned,
+                    "target_mass_amu": target_mass_amu,
+                    "product_mass": product_mass,
+                    "q_value": q_value,
+                    "level_energies": level_energies,
+                    "branching_data": branching_data,
+                    "energy_keys": sorted(branching_data.keys()),
+                    "gamma_cascades": gamma_cascades,
+                }
+            )
 
         def _worker(e, intensity, t_data):
-            min_xs_energy = min(t_data['energy_keys'])
+            min_xs_energy = min(t_data["energy_keys"])
             if e < min_xs_energy:
                 return None
 
-            energy_keys = t_data['energy_keys']
-            alpha_energy_index = np.searchsorted(energy_keys, e, side='right') - 1
+            energy_keys = t_data["energy_keys"]
+            alpha_energy_index = np.searchsorted(energy_keys, e, side="right") - 1
             if alpha_energy_index < 0:
                 alpha_energy_index = 0
             if alpha_energy_index >= len(energy_keys):
                 alpha_energy_index = len(energy_keys) - 1
 
             closest_energy = energy_keys[alpha_energy_index]
-            f_branching = np.array(t_data['branching_data'][closest_energy])
+            f_branching = np.array(t_data["branching_data"][closest_energy])
 
             valid_levels = []
             valid_bf_columns = []
-            for level_idx, level_energy in enumerate(t_data['level_energies']):
-                q_eff = t_data['q_value'] - level_energy
+            for level_idx, level_energy in enumerate(t_data["level_energies"]):
+                q_eff = t_data["q_value"] - level_energy
                 if q_eff < 0:
-                    threshold = -q_eff * (ANEUT_MASS + t_data['product_mass']) / t_data['target_mass_amu']
+                    threshold = (
+                        -q_eff
+                        * (ANEUT_MASS + t_data["product_mass"])
+                        / t_data["target_mass_amu"]
+                    )
                 else:
                     threshold = 0
                 if e >= threshold and level_energy >= 0 and level_energy < 50:
@@ -652,25 +784,26 @@ class Transport(object):
             if not valid_levels:
                 return None
 
-            scale = t_data['afrac'] * intensity
+            scale = t_data["afrac"] * intensity
             p, spectrum, gamma_y, gamma_lines = Transport._integrate_over_ebins(
                 e,
                 neutron_energy_bins,
-                t_data['an_xs_binned'],
+                t_data["an_xs_binned"],
                 stopping_binned,
-                t_data['branching_data'],
+                t_data["branching_data"],
                 valid_levels,
-                t_data['q_value'],
-                t_data['product_mass'],
-                t_data['target_mass_amu'],
-                t_data['energy_keys'],
-                gamma_cascades=t_data['gamma_cascades'] if calculate_gammas else None,
+                t_data["q_value"],
+                t_data["product_mass"],
+                t_data["target_mass_amu"],
+                t_data["energy_keys"],
+                gamma_cascades=t_data["gamma_cascades"] if calculate_gammas else None,
+                quadrature="trapezoid",
             )
             return {
-                'p': p * scale,
-                'spectrum': spectrum * scale,
-                'gamma_y': gamma_y * scale,
-                'gamma_lines': _gamma_line_pairs(
+                "p": p * scale,
+                "spectrum": spectrum * scale,
+                "gamma_y": gamma_y * scale,
+                "gamma_lines": _gamma_line_pairs(
                     (eg, ig * scale) for eg, ig in gamma_lines
                 ),
             }
@@ -689,11 +822,11 @@ class Transport(object):
             result = future.result()
             if result is None:
                 continue
-            p_total += result['p']
-            total_spectrum += result['spectrum']
+            p_total += result["p"]
+            total_spectrum += result["spectrum"]
             if calculate_gammas:
-                total_gamma_yield += result['gamma_y']
-                for eg, ig in result['gamma_lines']:
+                total_gamma_yield += result["gamma_y"]
+                for eg, ig in result["gamma_lines"]:
                     total_gamma_lines[eg] += ig
 
         if np.sum(total_spectrum) > 0:
@@ -702,30 +835,358 @@ class Transport(object):
             normalized_spectrum = total_spectrum
 
         results = {
-            'neutron_yield': p_total,
-            'neutron_spectrum': normalized_spectrum,
-            'neutron_energy_bins': neutron_energy_bins
+            "neutron_yield": p_total,
+            "neutron_spectrum": normalized_spectrum,
+            "neutron_energy_bins": neutron_energy_bins,
         }
 
         if calculate_gammas:
-            results['gamma_yield'] = total_gamma_yield
-            results['gamma_lines'] = _gamma_line_pairs(sorted(total_gamma_lines.items()))
+            results["gamma_yield"] = total_gamma_yield
+            results["gamma_lines"] = _gamma_line_pairs(
+                sorted(total_gamma_lines.items())
+            )
 
         return results
 
     @staticmethod
+    def beam_problem_xs_sensitivity(
+        energies,
+        matdef,
+        data_dir=None,
+        num_alpha_groups=None,
+        min_alpha_energy=None,
+        max_alpha_energy=None,
+        neutron_energy_bins=None,
+        an_xs_data_dir=None,
+        stopping_power_data_dir=None,
+    ):
+        """
+        dQ/dsigma_hat for each target's (alpha,n) cross-section table.
+        Returns dict keyed by target ZAID:
+            { zaid: {'energies': ee_cs, 'xs': cx_cs, 'dQ_dsigma_hat': vector} }
+        Differentiation is w.r.t. the BINNED table (an_xs_binned on `ebins`),
+        which is what the integrator sees.
+        """
+        if num_alpha_groups is None:
+            num_alpha_groups = 15000
+        if min_alpha_energy is None:
+            min_alpha_energy = 1e-11
+        if max_alpha_energy is None:
+            max_alpha_energy = 15
+        ebins = np.linspace(min_alpha_energy, max_alpha_energy, num_alpha_groups + 1)
+        if neutron_energy_bins is None:
+            neutron_energy_bins = np.linspace(15.0, 0.0, 101)
+
+        mass_fractions, atom_fractions = matdef_to_zaids(matdef)
+        # print(f"mass fractions {mass_fractions}, atom_fractions {atom_fractions}")
+
+        stopping_data_source = (
+            stopping_power_data_dir if stopping_power_data_dir is not None else data_dir
+        )
+        an_xs_data_source = an_xs_data_dir if an_xs_data_dir is not None else data_dir
+
+        stopping_power = get_composite_stopping(mass_fractions, stopping_data_source)
+        stopping_binned = rebin_xs(stopping_power, ebins, extrapolate=True)
+
+        # ---- identical target setup (no gamma) ----
+        target_data_list = []
+        for zaid, afrac in atom_fractions.items():
+            an_xs_data = get_an_xs(zaid, an_xs_data_source)
+            if an_xs_data is None:
+                continue
+            an_xs_binned = rebin_xs(an_xs_data, ebins)
+            target_mass_amu = atomic_data.get_atomic_mass(zaid)
+            if target_mass_amu is None:
+                continue
+            z = zaid // 1000
+            a = zaid % 1000
+            product_zaid = (z + 2) * 1000 + (a + 3)
+            product_mass = atomic_data.get_atomic_mass(product_zaid)
+            if product_mass is None:
+                continue
+            q_value, level_energies, branching_data = get_branching_info(
+                zaid, an_xs_data_source
+            )
+            if (
+                q_value is None
+                or level_energies is None
+                or branching_data is None
+                or len(level_energies) == 0
+            ):
+                continue
+            target_data_list.append(
+                {
+                    "zaid": zaid,
+                    "afrac": afrac,
+                    "an_xs_binned": an_xs_binned,
+                    "target_mass_amu": target_mass_amu,
+                    "product_mass": product_mass,
+                    "q_value": q_value,
+                    "level_energies": level_energies,
+                    "branching_data": branching_data,
+                    "energy_keys": sorted(branching_data.keys()),
+                }
+            )
+
+        # ---- worker: same filter, returns sensitivity vector ----
+        def _worker(e, intensity, t_data):
+            if e < min(t_data["energy_keys"]):
+                return None
+            valid_levels = []
+            for level_energy in t_data["level_energies"]:
+                q_eff = t_data["q_value"] - level_energy
+                if q_eff < 0:
+                    threshold = (
+                        -q_eff
+                        * (ANEUT_MASS + t_data["product_mass"])
+                        / t_data["target_mass_amu"]
+                    )
+                else:
+                    threshold = 0
+                if e >= threshold and 0 <= level_energy < 50:
+                    valid_levels.append(level_energy)
+            if not valid_levels:
+                return None
+
+            scale = t_data["afrac"] * intensity
+            _, _, _, _, grid = Transport._integrate_over_ebins(
+                e,
+                neutron_energy_bins,
+                t_data["an_xs_binned"],
+                stopping_binned,
+                t_data["branching_data"],
+                valid_levels,
+                t_data["q_value"],
+                t_data["product_mass"],
+                t_data["target_mass_amu"],
+                t_data["energy_keys"],
+                quadrature="trapezoid",
+                return_grid_weights=True,
+            )
+            g1 = link1_grid(grid)
+            dsh = link3_collapse(grid, g1)
+            return {"zaid": t_data["zaid"], "ee_cs": grid["ee_cs"], "dsh": dsh * scale}
+
+        # ---- reduce: sum per target ZAID over all lines ----
+        accum = {}  # zaid -> [ee_cs, summed vector]
+        futures = []
+        with ThreadPoolExecutor() as pool:
+            for e_i_pair in energies:
+                e, intensity = e_i_pair[0], e_i_pair[1]
+                if intensity == 0:
+                    continue
+                for t_data in target_data_list:
+                    futures.append(pool.submit(_worker, e, intensity, t_data))
+
+        for future in futures:
+            r = future.result()
+            if r is None:
+                continue
+            zaid = r["zaid"]
+            if zaid not in accum:
+                accum[zaid] = [r["ee_cs"], np.zeros_like(r["dsh"])]
+            accum[zaid][1] += r["dsh"]
+
+        # ---- package ----
+        out = {}
+        for t_data in target_data_list:
+            zaid = t_data["zaid"]
+            if zaid not in accum:
+                continue
+            ee_cs, sens = accum[zaid]
+            cx = np.array([t_data["an_xs_binned"][k] for k in ee_cs])
+            out[zaid] = {"energies": ee_cs, "xs": cx, "dQ_dsigma_hat": sens}
+        return out
+
+    @staticmethod
+    def beam_problem_stopping_sensitivity(
+        energies,
+        matdef,
+        data_dir=None,
+        num_alpha_groups=None,
+        min_alpha_energy=None,
+        max_alpha_energy=None,
+        neutron_energy_bins=None,
+        an_xs_data_dir=None,
+        stopping_power_data_dir=None,
+    ):
+        """dQ/dc_{j,1..5} per stopping ELEMENT j (Eqs 38 + 68-72; Favorite Table 8).
+        Returns {Z: {'afrac': N_j/N, 'dQ_dc': array([c1..c5])}} in native units;
+        multiply by RHO to compare to Favorite. Call per emitter to match table rows."""
+        if num_alpha_groups is None:
+            num_alpha_groups = 15000
+        if min_alpha_energy is None:
+            min_alpha_energy = 1e-11
+        if max_alpha_energy is None:
+            max_alpha_energy = 15
+        ebins = np.linspace(min_alpha_energy, max_alpha_energy, num_alpha_groups + 1)
+        if neutron_energy_bins is None:
+            neutron_energy_bins = np.linspace(15.0, 0.0, 101)
+
+        mass_fractions, atom_fractions = matdef_to_zaids(matdef)
+        # print(f"mass fractions {mass_fractions}, atom_fractions {atom_fractions}")
+
+        stopping_data_source = (
+            stopping_power_data_dir if stopping_power_data_dir is not None else data_dir
+        )
+        an_xs_data_source = an_xs_data_dir if an_xs_data_dir is not None else data_dir
+
+        stopping_power = get_composite_stopping(mass_fractions, stopping_data_source)
+        stopping_binned = rebin_xs(stopping_power, ebins, extrapolate=True)
+
+        # ---- identical target setup (no gamma) ----
+        target_data_list = []
+        for zaid, afrac in atom_fractions.items():
+            an_xs_data = get_an_xs(zaid, an_xs_data_source)
+            if an_xs_data is None:
+                continue
+            an_xs_binned = rebin_xs(an_xs_data, ebins)
+            target_mass_amu = atomic_data.get_atomic_mass(zaid)
+            if target_mass_amu is None:
+                continue
+            z = zaid // 1000
+            a = zaid % 1000
+            product_zaid = (z + 2) * 1000 + (a + 3)
+            product_mass = atomic_data.get_atomic_mass(product_zaid)
+            if product_mass is None:
+                continue
+            q_value, level_energies, branching_data = get_branching_info(
+                zaid, an_xs_data_source
+            )
+            if (
+                q_value is None
+                or level_energies is None
+                or branching_data is None
+                or len(level_energies) == 0
+            ):
+                continue
+            target_data_list.append(
+                {
+                    "zaid": zaid,
+                    "afrac": afrac,
+                    "an_xs_binned": an_xs_binned,
+                    "target_mass_amu": target_mass_amu,
+                    "product_mass": product_mass,
+                    "q_value": q_value,
+                    "level_energies": level_energies,
+                    "branching_data": branching_data,
+                    "energy_keys": sorted(branching_data.keys()),
+                }
+            )
+        # elemental atom fractions (c's are per element; electronic partials
+        # are isotope independent, so isotopic fractions just sum)
+        elem_afrac = {}
+        for zaid, af in atom_fractions.items():
+            z = zaid // 1000
+            elem_afrac[z] = elem_afrac.get(z, 0.0) + af
+
+        def _worker(e, intensity, t_data):
+            if e < min(t_data["energy_keys"]):
+                return None
+            valid_levels = []
+            for level_energy in t_data["level_energies"]:
+                q_eff = t_data["q_value"] - level_energy
+                threshold = (
+                    (
+                        -q_eff
+                        * (ANEUT_MASS + t_data["product_mass"])
+                        / t_data["target_mass_amu"]
+                    )
+                    if q_eff < 0
+                    else 0
+                )
+                if e >= threshold and 0 <= level_energy < 50:
+                    valid_levels.append(level_energy)
+            if not valid_levels:
+                return None
+            scale = t_data["afrac"] * intensity
+            _, _, _, _, grid = Transport._integrate_over_ebins(
+                e,
+                neutron_energy_bins,
+                t_data["an_xs_binned"],
+                stopping_binned,
+                t_data["branching_data"],
+                valid_levels,
+                t_data["q_value"],
+                t_data["product_mass"],
+                t_data["target_mass_amu"],
+                t_data["energy_keys"],
+                quadrature="trapezoid",
+                return_grid_weights=True,
+            )
+            g1 = link1_sp_grid(grid)
+            return {
+                "zaid": t_data["zaid"],
+                "ee_sp": grid["ee_sp"],
+                "d": link3_collapse(grid, g1, table="sp") * scale,
+            }
+
+        # reduce: ONE composite vector, summed over all lines and all targets
+        ee_sp, d_comp = None, None
+        futures = []
+        with ThreadPoolExecutor() as pool:
+            for e_i_pair in energies:
+                e, intensity = e_i_pair[0], e_i_pair[1]
+                if intensity == 0:
+                    continue
+                for t_data in target_data_list:
+                    futures.append(pool.submit(_worker, e, intensity, t_data))
+
+        for future in futures:
+            r = future.result()
+            if r is None:
+                continue
+            if d_comp is None:
+                ee_sp = r["ee_sp"]
+                d_comp = np.zeros_like(r["d"])
+            d_comp += r["d"]
+
+        if d_comp is None:
+            return {}
+        # chain to c, consistent with the pipeline's interpolation layers:
+        # analytic partials on the RAW table grid, then interp onto ee_sp
+        # exactly as rebin_xs(extrapolate=True) does for the values.
+        raw_E = np.arange(
+            0.1, 15.1, 0.1
+        )  # MUST match get_sources_stopping_power default
+        out = {}
+        stopping_src = stopping_power_data_dir if stopping_power_data_dir else data_dir
+        for z_elem, af_el in elem_afrac.items():
+            c = get_tape2_coeffs(z_elem, stopping_src)
+
+            d_raw = deps_dc_electronic(raw_E, c) / 1e21  # MeV cm^2 per c-unit
+            d_bin = np.column_stack(
+                [
+                    np.interp(
+                        ee_sp, raw_E, d_raw[:, n], left=d_raw[0, n], right=d_raw[-1, n]
+                    )
+                    for n in range(5)
+                ]
+            )
+            dqdc = af_el * (d_comp @ d_bin)
+
+            out[z_elem] = {
+                "energies": ee_sp,
+                # d(eps_comp,k)/d(eps_hat_elem,k) = N_j/N:
+                "dQ_deps_hat": af_el * d_comp,
+                "dQ_dc": dqdc,
+            }
+        return out
+
+    @staticmethod
     def homogeneous_problem(
-            matdef,
-            data_dir=None,
-            num_alpha_groups=None,
-            min_alpha_energy=None,
-            max_alpha_energy=None,
-            neutron_energy_bins=None,
-            an_xs_data_dir=None,
-            stopping_power_data_dir=None,
-            decay_data_dir=None,
-            calculate_gammas=False,
-            gamma_data_dir=None):
+        matdef,
+        data_dir=None,
+        num_alpha_groups=None,
+        min_alpha_energy=None,
+        max_alpha_energy=None,
+        neutron_energy_bins=None,
+        an_xs_data_dir=None,
+        stopping_power_data_dir=None,
+        decay_data_dir=None,
+        calculate_gammas=False,
+        gamma_data_dir=None,
+    ):
         """
         Calculate neutron production from uniform mixture of alpha emitters in target material.
 
@@ -767,13 +1228,24 @@ class Transport(object):
             a_per_sec_per_atom, alpha_spectrum = get_decay_spectrum(
                 zaid,
                 data_dir=decay_data_dir if decay_data_dir is not None else data_dir,
-                decay_mode='alpha'
+                decay_mode="alpha",
             )
 
             for line in alpha_spectrum:
                 e = line[0]
                 i = line[1] * a_per_sec_per_atom * atoms_per_gram
                 spectrum[e] += i
+
+            # DEBUG, print alpha lines
+            # print(
+            #     zaid,
+            #     "alphas/s/g =",
+            #     a_per_sec_per_atom * atoms_per_gram,
+            #     "n_lines =",
+            #     len(alpha_spectrum),
+            # )
+            # for e, i in alpha_spectrum:
+            #     print(f"   {e:.4f} MeV  {i:.4e}")
 
         energies = [[e, float(i)] for e, i in spectrum.items()]
 
@@ -783,21 +1255,42 @@ class Transport(object):
         decay_data_source = decay_data_dir if decay_data_dir is not None else data_dir
 
         beam_results = Transport.beam_problem(
-            energies, mass_fractions, data_dir=data_dir,
+            energies,
+            mass_fractions,
+            data_dir=data_dir,
             num_alpha_groups=num_alpha_groups,
             min_alpha_energy=min_alpha_energy,
             max_alpha_energy=max_alpha_energy,
             neutron_energy_bins=neutron_energy_bins,
-            an_xs_data_dir=an_xs_data_dir, stopping_power_data_dir=stopping_power_data_dir,
+            an_xs_data_dir=an_xs_data_dir,
+            stopping_power_data_dir=stopping_power_data_dir,
             calculate_gammas=calculate_gammas,
-            gamma_data_dir=gamma_data_dir)
+            gamma_data_dir=gamma_data_dir,
+        )
+        sens = Transport.beam_problem_xs_sensitivity(
+            energies,
+            matdef,
+            data_dir=None,
+            num_alpha_groups=num_alpha_groups,
+            min_alpha_energy=min_alpha_energy,
+            max_alpha_energy=max_alpha_energy,
+            neutron_energy_bins=neutron_energy_bins,
+            an_xs_data_dir=an_xs_data_dir,
+            stopping_power_data_dir=stopping_power_data_dir,
+        )
+        for zaid, d in sens.items():
+            for p, (E, xs, dQ) in enumerate(
+                zip(d["energies"], d["xs"], d["dQ_dsigma_hat"])
+            ):
+                if dQ != 0:
+                    print(zaid, p, E, xs, dQ)
 
-        p_total_an = beam_results['neutron_yield']
-        spectrum_an = beam_results['neutron_spectrum']
-        neutron_energy_bins = beam_results['neutron_energy_bins']
+        p_total_an = beam_results["neutron_yield"]
+        spectrum_an = beam_results["neutron_spectrum"]
+        neutron_energy_bins = beam_results["neutron_energy_bins"]
 
-        gamma_yield_an = beam_results.get('gamma_yield', 0.0)
-        gamma_lines_an = beam_results.get('gamma_lines', [])
+        gamma_yield_an = beam_results.get("gamma_yield", 0.0)
+        gamma_lines_an = beam_results.get("gamma_lines", [])
 
         p_total_sf = 0.0
         spectrum_sf = np.zeros(len(neutron_energy_bins) - 1)
@@ -808,54 +1301,50 @@ class Transport(object):
             atoms_per_gram = AVOGADRO_NUM / atomic_mass * wtfrac
 
             sf_strength, endf_spectrum, sf_params = get_decay_spectrum(
-                zaid,
-                data_dir=decay_data_source,
-                decay_mode='sf',
-                return_params=True
+                zaid, data_dir=decay_data_source, decay_mode="sf", return_params=True
             )
 
             if sf_strength == 0.0 or not sf_params:
                 continue
 
-            watt_a = sf_params.get('watt_a', 0.0)
-            watt_b = sf_params.get('watt_b', 0.0)
-            nubar = sf_params.get('nubar', 0.0)
-            endf_avg_energy = sf_params.get('avg_energy', 0.0)
+            watt_a = sf_params.get("watt_a", 0.0)
+            watt_b = sf_params.get("watt_b", 0.0)
+            nubar = sf_params.get("nubar", 0.0)
+            endf_avg_energy = sf_params.get("avg_energy", 0.0)
 
             sf_yield_nuclide = sf_strength * atoms_per_gram
             p_total_sf += sf_yield_nuclide
 
             if watt_a > 0.0 and watt_b > 0.0:
                 watt_spec = Transport._calculate_watt_spectrum(
-                    neutron_energy_bins,
-                    watt_a,
-                    watt_b,
-                    normalize=True
+                    neutron_energy_bins, watt_a, watt_b, normalize=True
                 )
                 spectrum_sf += sf_yield_nuclide * watt_spec
             elif endf_spectrum and len(endf_spectrum) > 0:
                 endf_spec_binned = rebin_endf_spectrum(
-                    endf_spectrum,
-                    neutron_energy_bins
+                    endf_spectrum, neutron_energy_bins
                 )
                 spectrum_sf += sf_yield_nuclide * endf_spec_binned
             else:
                 logger.warning(
-                    f"ZAID {zaid}: Has SF yield but missing Watt parameters (a={watt_a}, b={watt_b}) and no ENDF spectrum. ")
+                    f"ZAID {zaid}: Has SF yield but missing Watt parameters (a={watt_a}, b={watt_b}) and no ENDF spectrum. "
+                )
 
             z = zaid // 1000
             a = zaid % 1000
             symbol = atomic_data.get_element_symbol(z)
-            sf_contributors.append({
-                'zaid': int(zaid),
-                'name': f"{symbol}-{a}",
-                'sf_yield': float(sf_yield_nuclide),
-                'sf_branching': float(sf_params.get('sf_branching', 0.0)),
-                'nubar': float(nubar),
-                'watt_a': float(watt_a),
-                'watt_b': float(watt_b),
-                'endf_avg_energy': float(endf_avg_energy)
-            })
+            sf_contributors.append(
+                {
+                    "zaid": int(zaid),
+                    "name": f"{symbol}-{a}",
+                    "sf_yield": float(sf_yield_nuclide),
+                    "sf_branching": float(sf_params.get("sf_branching", 0.0)),
+                    "nubar": float(nubar),
+                    "watt_a": float(watt_a),
+                    "watt_b": float(watt_b),
+                    "endf_avg_energy": float(endf_avg_energy),
+                }
+            )
 
         if np.sum(spectrum_sf) > 0:
             spectrum_sf_normalized = spectrum_sf / np.sum(spectrum_sf)
@@ -866,8 +1355,7 @@ class Transport(object):
 
         if p_total_combined > 0:
             spectrum_combined = (
-                p_total_an * spectrum_an +
-                p_total_sf * spectrum_sf_normalized
+                p_total_an * spectrum_an + p_total_sf * spectrum_sf_normalized
             ) / p_total_combined
         else:
             spectrum_combined = spectrum_an
@@ -875,22 +1363,27 @@ class Transport(object):
         def calc_avg_energy(spec, ebins):
             """Calculate average energy from spectrum (for non-Watt spectra)."""
             bin_centers = 0.5 * (ebins[:-1] + ebins[1:])
-            return float(np.sum(spec * bin_centers)
-                         ) if np.sum(spec) > 0 else 0.0
+            return float(np.sum(spec * bin_centers)) if np.sum(spec) > 0 else 0.0
 
         avg_energy_sf = 0.0
         if sf_contributors:
             total_sf_yield = 0.0
             weighted_ebar_sum = 0.0
             for contrib in sf_contributors:
-                watt_a_contrib = contrib['watt_a']
-                watt_b_contrib = contrib['watt_b']
-                sf_yield_contrib = contrib['sf_yield']
-                endf_avg_contrib = contrib.get('endf_avg_energy', 0.0)
+                watt_a_contrib = contrib["watt_a"]
+                watt_b_contrib = contrib["watt_b"]
+                sf_yield_contrib = contrib["sf_yield"]
+                endf_avg_contrib = contrib.get("endf_avg_energy", 0.0)
 
-                if watt_a_contrib > 0.0 and watt_b_contrib > 0.0 and sf_yield_contrib > 0.0:
-                    ebar_contrib = 0.25 * watt_a_contrib * watt_a_contrib * \
-                        watt_b_contrib + 1.5 * watt_a_contrib
+                if (
+                    watt_a_contrib > 0.0
+                    and watt_b_contrib > 0.0
+                    and sf_yield_contrib > 0.0
+                ):
+                    ebar_contrib = (
+                        0.25 * watt_a_contrib * watt_a_contrib * watt_b_contrib
+                        + 1.5 * watt_a_contrib
+                    )
                     weighted_ebar_sum += ebar_contrib * sf_yield_contrib
                     total_sf_yield += sf_yield_contrib
                 elif endf_avg_contrib > 0.0 and sf_yield_contrib > 0.0:
@@ -901,38 +1394,37 @@ class Transport(object):
                 avg_energy_sf = weighted_ebar_sum / total_sf_yield
             else:
                 avg_energy_sf = calc_avg_energy(
-                    spectrum_sf_normalized, neutron_energy_bins)
+                    spectrum_sf_normalized, neutron_energy_bins
+                )
         else:
-            avg_energy_sf = calc_avg_energy(
-                spectrum_sf_normalized, neutron_energy_bins)
+            avg_energy_sf = calc_avg_energy(spectrum_sf_normalized, neutron_energy_bins)
 
         avg_energy_an = calc_avg_energy(spectrum_an, neutron_energy_bins)
-        avg_energy_total = calc_avg_energy(
-            spectrum_combined, neutron_energy_bins)
+        avg_energy_total = calc_avg_energy(spectrum_combined, neutron_energy_bins)
 
         result = {
-            'an_yield': float(p_total_an),
-            'sf_yield': float(p_total_sf),
-            'combined_yield': float(p_total_combined),
-            'an_spectrum': spectrum_an.tolist() if isinstance(
-                spectrum_an,
-                np.ndarray) else spectrum_an,
-            'sf_spectrum': spectrum_sf_normalized.tolist(),
-            'combined_spectrum': spectrum_combined.tolist() if isinstance(
-                spectrum_combined,
-                np.ndarray) else spectrum_combined,
-            'neutron_energy_bins': neutron_energy_bins.tolist(),
-            'average_energy_an': avg_energy_an,
-            'average_energy_sf': avg_energy_sf,
-            'average_energy': avg_energy_total,
+            "an_yield": float(p_total_an),
+            "sf_yield": float(p_total_sf),
+            "combined_yield": float(p_total_combined),
+            "an_spectrum": spectrum_an.tolist()
+            if isinstance(spectrum_an, np.ndarray)
+            else spectrum_an,
+            "sf_spectrum": spectrum_sf_normalized.tolist(),
+            "combined_spectrum": spectrum_combined.tolist()
+            if isinstance(spectrum_combined, np.ndarray)
+            else spectrum_combined,
+            "neutron_energy_bins": neutron_energy_bins.tolist(),
+            "average_energy_an": avg_energy_an,
+            "average_energy_sf": avg_energy_sf,
+            "average_energy": avg_energy_total,
         }
 
         if calculate_gammas:
-            result['gamma_yield'] = float(gamma_yield_an)
-            result['gamma_lines'] = gamma_lines_an
+            result["gamma_yield"] = float(gamma_yield_an)
+            result["gamma_lines"] = gamma_lines_an
 
         if sf_contributors:
-            result['sf_contributors'] = sf_contributors
+            result["sf_contributors"] = sf_contributors
 
         return result
 
@@ -953,13 +1445,13 @@ class Transport(object):
         cs_values = np.array(list(an_xs_binned.values()))
         sp_values = np.array(list(stopping_binned.values()))
 
-        alpha_idx = np.searchsorted(ebins, e_alpha, side='right') - 1
+        alpha_idx = np.searchsorted(ebins, e_alpha, side="right") - 1
         if alpha_idx < 0 or alpha_idx >= len(ebins) - 1:
             return 0.0
 
-        de = np.diff(ebins[:alpha_idx + 1])
-        cs_avg = (cs_values[:alpha_idx] + cs_values[1:alpha_idx + 1]) / 2
-        sp_avg = (sp_values[:alpha_idx] + sp_values[1:alpha_idx + 1]) / 2
+        de = np.diff(ebins[: alpha_idx + 1])
+        cs_avg = (cs_values[:alpha_idx] + cs_values[1 : alpha_idx + 1]) / 2
+        sp_avg = (sp_values[:alpha_idx] + sp_values[1 : alpha_idx + 1]) / 2
 
         cs_avg_cm2 = cs_avg * 1e-24
 
@@ -975,7 +1467,7 @@ class Transport(object):
         neutron_energy_bins: np.ndarray,
         watt_a: float,
         watt_b: float,
-        normalize: bool = True
+        normalize: bool = True,
     ) -> np.ndarray:
         """
         Calculate Watt fission spectrum using analytical integration.
@@ -1063,9 +1555,7 @@ class Transport(object):
 
         return spectrum
 
-    def _integrate_inverse_stopping(
-            stopping_power,
-            max_energy=15.0):
+    def _integrate_inverse_stopping(stopping_power, max_energy=15.0):
         """
         Calculate range integral for alpha particles in material.
 
@@ -1109,7 +1599,7 @@ class Transport(object):
         num_alpha_groups=None,
         min_alpha_energy=None,
         max_alpha_energy=None,
-        n_angular_bins=20
+        n_angular_bins=20,
     ):
         """
         Calculate exit energies of alphas after traversing intermediate layer with angular dependence.
@@ -1135,12 +1625,15 @@ class Transport(object):
 
         mass_fractions, atom_fractions = matdef_to_zaids(layer_matdef)
 
-        avg_atomic_mass = sum(atomic_data.get_atomic_mass(zaid) * afrac
-                              for zaid, afrac in atom_fractions.items())
+        avg_atomic_mass = sum(
+            atomic_data.get_atomic_mass(zaid) * afrac
+            for zaid, afrac in atom_fractions.items()
+        )
         atom_density = layer_density * AVOGADRO_NUM / avg_atomic_mass
 
         stopping = get_composite_stopping(
-            mass_fractions, data_dir=stopping_power_data_dir)
+            mass_fractions, data_dir=stopping_power_data_dir
+        )
 
         stopping_abs = {e: s * atom_density for e, s in stopping.items()}
 
@@ -1188,11 +1681,15 @@ class Transport(object):
         range_in_arr = np.interp(e_in_arr, energies, range_table)
         range_out = range_in_arr[:, None] - path_lengths[None, :]
         valid_mask = range_in_arr[:, None] >= path_lengths[None, :]
-        e_out_all = np.interp(range_out.ravel(), range_table, energies).reshape(range_out.shape)
+        e_out_all = np.interp(range_out.ravel(), range_table, energies).reshape(
+            range_out.shape
+        )
         valid_mask &= (e_out_all > 0) & (e_out_all < e_in_arr[:, None])
 
         e_out_valid = e_out_all[valid_mask]
-        intensity_out_valid = (intensity_arr[:, None] * d_omega_normalized[None, :])[valid_mask]
+        intensity_out_valid = (intensity_arr[:, None] * d_omega_normalized[None, :])[
+            valid_mask
+        ]
 
         if len(e_out_valid) == 0:
             return []
@@ -1214,7 +1711,7 @@ class Transport(object):
         min_alpha_energy=None,
         max_alpha_energy=None,
         stopping_power_data_dir=None,
-        n_angular_bins=20
+        n_angular_bins=20,
     ):
         """
         Calculate alpha spectrum at final interface after degradation through all intermediate layers.
@@ -1244,20 +1741,20 @@ class Transport(object):
             num_alpha_groups=num_alpha_groups,
             min_alpha_energy=min_alpha_energy,
             max_alpha_energy=max_alpha_energy,
-            stopping_power_data_dir=stopping_power_data_dir
+            stopping_power_data_dir=stopping_power_data_dir,
         )
 
         for layer in intermediate_layers:
             alpha_spectrum = Transport.degrade_alpha_energy_through_layer(
                 alpha_energies=alpha_spectrum,
-                layer_matdef=layer['matdef'],
-                layer_density=layer['density'],
-                layer_thickness=layer['thickness'],
+                layer_matdef=layer["matdef"],
+                layer_density=layer["density"],
+                layer_thickness=layer["thickness"],
                 stopping_power_data_dir=stopping_power_data_dir,
                 num_alpha_groups=num_alpha_groups,
                 min_alpha_energy=min_alpha_energy,
                 max_alpha_energy=max_alpha_energy,
-                n_angular_bins=n_angular_bins
+                n_angular_bins=n_angular_bins,
             )
             if len(alpha_spectrum) == 0:
                 logger.warning("All alphas stopped in intermediate layers")
@@ -1266,13 +1763,15 @@ class Transport(object):
         return alpha_spectrum
 
     @staticmethod
-    def interface_alpha_term(source_matdef,
-                             source_density,
-                             num_alpha_groups=None,
-                             min_alpha_energy=None,
-                             max_alpha_energy=None,
-                             stopping_power_data_dir=None,
-                             decay_data_dir=None):
+    def interface_alpha_term(
+        source_matdef,
+        source_density,
+        num_alpha_groups=None,
+        min_alpha_energy=None,
+        max_alpha_energy=None,
+        stopping_power_data_dir=None,
+        decay_data_dir=None,
+    ):
         """
         Calculate alpha spectrum at interface from volumetric source emission.
 
@@ -1291,18 +1790,24 @@ class Transport(object):
             list - [(energy_MeV, intensity), ...] pairs for alpha spectrum at interface
         """
         mass_fractions, atom_fractions = matdef_to_zaids(source_matdef)
-        avg_atomic_mass = sum(atomic_data.get_atomic_mass(zaid) * afrac
-                              for zaid, afrac in atom_fractions.items())
+        avg_atomic_mass = sum(
+            atomic_data.get_atomic_mass(zaid) * afrac
+            for zaid, afrac in atom_fractions.items()
+        )
         atom_density = source_density * AVOGADRO_NUM / avg_atomic_mass
 
-        energies = Transport.get_bulk_alpha_source(source_matdef, decay_data_dir=decay_data_dir)
+        energies = Transport.get_bulk_alpha_source(
+            source_matdef, decay_data_dir=decay_data_dir
+        )
         volumetric_energies = [[e, i * source_density] for e, i in energies]
         max_energy = max([e[0] for e in volumetric_energies])
         stopping = get_composite_stopping(
-            mass_fractions, data_dir=stopping_power_data_dir)
+            mass_fractions, data_dir=stopping_power_data_dir
+        )
         stopping = {e: s * atom_density for e, s in stopping.items()}
         stopping_integral = Transport._integrate_inverse_stopping(
-            stopping, max_energy=max_energy)
+            stopping, max_energy=max_energy
+        )
         interface_energies = {}
         for e_i in volumetric_energies:
             ev = e_i[0]
@@ -1316,8 +1821,7 @@ class Transport(object):
                         interface_energies[eg] += ig
                     else:
                         interface_energies[eg] = ig
-        interface_energies_list = [(e, i)
-                                   for e, i in interface_energies.items()]
+        interface_energies_list = [(e, i) for e, i in interface_energies.items()]
         interface_energies_list.sort(key=lambda x: x[0])
         return interface_energies_list
 
@@ -1346,18 +1850,18 @@ class Transport(object):
                 - neutron_energy_bins: list
                 - spectrum_energy_bins: list
         """
-        num_alpha_groups = config.get('num_alpha_groups')
-        min_alpha_energy = config.get('min_alpha_energy')
-        max_alpha_energy = config.get('max_alpha_energy')
-        neutron_energy_bins = config.get('neutron_energy_bins')
-        an_xs_data_dir = config.get('an_xs_data_dir')
-        stopping_power_data_dir = config.get('stopping_power_data_dir')
-        decay_data_dir = config.get('decay_data_dir')
-        source_matdef = config['source_matdef']
-        source_density = config.get('source_density')
+        num_alpha_groups = config.get("num_alpha_groups")
+        min_alpha_energy = config.get("min_alpha_energy")
+        max_alpha_energy = config.get("max_alpha_energy")
+        neutron_energy_bins = config.get("neutron_energy_bins")
+        an_xs_data_dir = config.get("an_xs_data_dir")
+        stopping_power_data_dir = config.get("stopping_power_data_dir")
+        decay_data_dir = config.get("decay_data_dir")
+        source_matdef = config["source_matdef"]
+        source_density = config.get("source_density")
 
-        calculate_gammas = config.get('calculate_gammas', True)
-        gamma_data_dir = config.get('gamma_data_dir')
+        calculate_gammas = config.get("calculate_gammas", True)
+        gamma_data_dir = config.get("gamma_data_dir")
 
         interface_spectrum = Transport.interface_alpha_term(
             source_matdef=source_matdef,
@@ -1366,10 +1870,11 @@ class Transport(object):
             min_alpha_energy=min_alpha_energy,
             max_alpha_energy=max_alpha_energy,
             stopping_power_data_dir=stopping_power_data_dir,
-            decay_data_dir=decay_data_dir
+            decay_data_dir=decay_data_dir,
         )
         beam_results = Transport.beam_problem(
-            interface_spectrum, config['target_matdef'],
+            interface_spectrum,
+            config["target_matdef"],
             data_dir=None,
             num_alpha_groups=num_alpha_groups,
             min_alpha_energy=min_alpha_energy,
@@ -1378,27 +1883,36 @@ class Transport(object):
             an_xs_data_dir=an_xs_data_dir,
             stopping_power_data_dir=stopping_power_data_dir,
             calculate_gammas=calculate_gammas,
-            gamma_data_dir=gamma_data_dir
+            gamma_data_dir=gamma_data_dir,
         )
 
-        p_total = beam_results['neutron_yield']
-        total_spectrum = beam_results['neutron_spectrum']
-        neutron_energy_bins = beam_results['neutron_energy_bins']
+        p_total = beam_results["neutron_yield"]
+        total_spectrum = beam_results["neutron_spectrum"]
+        neutron_energy_bins = beam_results["neutron_energy_bins"]
 
         absolute_spectrum = None
         if total_spectrum is not None and p_total > 0:
             absolute_spectrum = total_spectrum * p_total
 
         results = {
-            'an_yield': float(p_total),
-            'an_spectrum': total_spectrum.tolist() if total_spectrum is not None else None,
-            'an_spectrum_absolute': absolute_spectrum.tolist() if absolute_spectrum is not None else None,
-            'neutron_energy_bins': neutron_energy_bins.tolist() if neutron_energy_bins is not None else None,
-            'spectrum_energy_bins': neutron_energy_bins.tolist() if neutron_energy_bins is not None else None}
+            "an_yield": float(p_total),
+            "an_spectrum": total_spectrum.tolist()
+            if total_spectrum is not None
+            else None,
+            "an_spectrum_absolute": absolute_spectrum.tolist()
+            if absolute_spectrum is not None
+            else None,
+            "neutron_energy_bins": neutron_energy_bins.tolist()
+            if neutron_energy_bins is not None
+            else None,
+            "spectrum_energy_bins": neutron_energy_bins.tolist()
+            if neutron_energy_bins is not None
+            else None,
+        }
 
-        if calculate_gammas and 'gamma_yield' in beam_results:
-            results['gamma_yield'] = float(beam_results['gamma_yield'])
-            results['gamma_lines'] = beam_results['gamma_lines']
+        if calculate_gammas and "gamma_yield" in beam_results:
+            results["gamma_yield"] = float(beam_results["gamma_yield"])
+            results["gamma_lines"] = beam_results["gamma_lines"]
 
         return results
 
@@ -1409,7 +1923,7 @@ class Transport(object):
         stopping_power_data_dir=None,
         decay_data_dir=None,
         min_alpha_energy=1e-11,
-        max_alpha_energy=15
+        max_alpha_energy=15,
     ):
         """
         Calculate alpha spectrum entering first layer from volumetric source emission.
@@ -1429,10 +1943,11 @@ class Transport(object):
             dict - Sparse dictionary {energy_MeV: intensity} for AB alpha spectrum
         """
 
-        source_mass_fractions, source_atom_fractions = matdef_to_zaids(
-            source_matdef)
-        source_avg_mass = sum(atomic_data.get_atomic_mass(zaid) * afrac
-                              for zaid, afrac in source_atom_fractions.items())
+        source_mass_fractions, source_atom_fractions = matdef_to_zaids(source_matdef)
+        source_avg_mass = sum(
+            atomic_data.get_atomic_mass(zaid) * afrac
+            for zaid, afrac in source_atom_fractions.items()
+        )
         source_atom_density = source_density * AVOGADRO_NUM / source_avg_mass
 
         VOLUMETRIC_DEA = 0.016
@@ -1442,36 +1957,33 @@ class Transport(object):
         dea = (max_alpha_energy - eamin) / num_vol_groups
 
         source_stopping = get_composite_stopping(
-            source_mass_fractions, stopping_power_data_dir)
-        source_stopping = rebin_xs(
-            source_stopping, energy_grid, extrapolate=True)
+            source_mass_fractions, stopping_power_data_dir
+        )
+        source_stopping = rebin_xs(source_stopping, energy_grid, extrapolate=True)
 
         scxa = np.array([source_stopping.get(e, 1e-30) for e in energy_grid])
         scxa = np.maximum(scxa, 1e-30)
 
         source_isotopes = []
         for zaid, faq in source_atom_fractions.items():
-            alam, alpha_spectrum = get_decay_spectrum(
-                zaid, data_dir=decay_data_dir)
+            alam, alpha_spectrum = get_decay_spectrum(zaid, data_dir=decay_data_dir)
             if alam > 0 and alpha_spectrum:
-                source_isotopes.append({
-                    'alam': alam,
-                    'faq': faq,
-                    'alpha_lines': alpha_spectrum
-                })
+                source_isotopes.append(
+                    {"alam": alam, "faq": faq, "alpha_lines": alpha_spectrum}
+                )
 
         GEOMETRIC_FACTOR_AB = 0.25
         astab = np.zeros(num_vol_groups)
 
         for isotope in source_isotopes:
-            fact = isotope['alam'] * isotope['faq'] * GEOMETRIC_FACTOR_AB
+            fact = isotope["alam"] * isotope["faq"] * GEOMETRIC_FACTOR_AB
             ps = np.zeros(num_vol_groups)
 
             p = np.zeros(num_vol_groups)
             for m in range(num_vol_groups):
                 p[m] = fact * (1.0 / scxa[m] + 1.0 / scxa[m + 1]) * dea / 2.0
 
-            for eala, fal in isotope['alpha_lines']:
+            for eala, fal in isotope["alpha_lines"]:
                 eala = min(eala, max_alpha_energy)
                 for m in range(num_vol_groups):
                     if eala >= energy_grid[m + 1]:
@@ -1486,7 +1998,8 @@ class Transport(object):
 
         return {
             (energy_grid[m] + energy_grid[m + 1]) / 2.0: astab[m]
-            for m in range(num_vol_groups) if astab[m] > 0
+            for m in range(num_vol_groups)
+            if astab[m] > 0
         }
 
     @staticmethod
@@ -1496,7 +2009,7 @@ class Transport(object):
         layer_atom_density,
         n_angular_bins,
         num_alpha_groups,
-        dea
+        dea,
     ):
         """
         Calculate energy degradation matrix for single layer traversal.
@@ -1522,8 +2035,9 @@ class Transport(object):
         safe_stopping = np.maximum(layer_stopping, 1e-30)
         inv_stopping = 1.0 / safe_stopping
 
-        bin_ranges = (dea / 2.0) * \
-            (inv_stopping[:-1] + inv_stopping[1:]) / layer_atom_density
+        bin_ranges = (
+            (dea / 2.0) * (inv_stopping[:-1] + inv_stopping[1:]) / layer_atom_density
+        )
         cum_range = np.concatenate(([0.0], np.cumsum(bin_ranges)))
 
         for i_ang in range(n_angular_bins):
@@ -1534,7 +2048,7 @@ class Transport(object):
 
             D = layer_thickness / cos_theta_i
             required_range = cum_range[:num_alpha_groups] + D
-            indices = np.searchsorted(cum_range, required_range, side='left')
+            indices = np.searchsorted(cum_range, required_range, side="left")
             itrans[i_ang, :] = np.minimum(indices - 1, num_alpha_groups)
 
         return itrans
@@ -1571,7 +2085,7 @@ class Transport(object):
         decay_data_dir=None,
         n_angular_bins=40,
         min_alpha_energy=1e-11,
-        max_alpha_energy=15
+        max_alpha_energy=15,
     ):
         """
         Calculate alpha spectrum entering target after degradation through all intermediate layers.
@@ -1596,10 +2110,11 @@ class Transport(object):
             dict - Sparse dictionary {energy_MeV: intensity} for BC alpha spectrum
         """
 
-        source_mass_fractions, source_atom_fractions = matdef_to_zaids(
-            source_matdef)
-        source_avg_mass = sum(atomic_data.get_atomic_mass(zaid) * afrac
-                              for zaid, afrac in source_atom_fractions.items())
+        source_mass_fractions, source_atom_fractions = matdef_to_zaids(source_matdef)
+        source_avg_mass = sum(
+            atomic_data.get_atomic_mass(zaid) * afrac
+            for zaid, afrac in source_atom_fractions.items()
+        )
         source_atom_density = source_density * AVOGADRO_NUM / source_avg_mass
 
         VOLUMETRIC_DEA = 0.016
@@ -1609,39 +2124,39 @@ class Transport(object):
         dea = (max_alpha_energy - eamin) / num_vol_groups
 
         source_stopping = get_composite_stopping(
-            source_mass_fractions, stopping_power_data_dir)
-        source_stopping = rebin_xs(
-            source_stopping, energy_grid, extrapolate=True)
+            source_mass_fractions, stopping_power_data_dir
+        )
+        source_stopping = rebin_xs(source_stopping, energy_grid, extrapolate=True)
 
         scxa = np.array([source_stopping.get(e, 1e-30) for e in energy_grid])
         scxa = np.maximum(scxa, 1e-30)
 
         theta = np.linspace(0, np.pi / 2, n_angular_bins + 1)
 
-        itrans_cumulative = np.zeros(
-            (n_angular_bins, num_vol_groups), dtype=int)
+        itrans_cumulative = np.zeros((n_angular_bins, num_vol_groups), dtype=int)
         for i_ang in range(n_angular_bins):
             itrans_cumulative[i_ang, :] = np.arange(num_vol_groups)
 
         for layer in intermediate_layers:
-            layer_matdef = layer['matdef']
-            layer_density = layer['density']
-            layer_thickness = layer['thickness']
+            layer_matdef = layer["matdef"]
+            layer_density = layer["density"]
+            layer_thickness = layer["thickness"]
 
-            layer_mass_fractions, layer_atom_fractions = matdef_to_zaids(
-                layer_matdef)
+            layer_mass_fractions, layer_atom_fractions = matdef_to_zaids(layer_matdef)
             layer_avg_mass = sum(
-                atomic_data.get_atomic_mass(zaid) * afrac for zaid,
-                afrac in layer_atom_fractions.items())
+                atomic_data.get_atomic_mass(zaid) * afrac
+                for zaid, afrac in layer_atom_fractions.items()
+            )
             layer_atom_density = layer_density * AVOGADRO_NUM / layer_avg_mass
 
             layer_stopping = get_composite_stopping(
-                layer_mass_fractions, stopping_power_data_dir)
-            layer_stopping = rebin_xs(
-                layer_stopping, energy_grid, extrapolate=True)
+                layer_mass_fractions, stopping_power_data_dir
+            )
+            layer_stopping = rebin_xs(layer_stopping, energy_grid, extrapolate=True)
 
             layer_stopping_array = np.array(
-                [layer_stopping.get(e, 1e-30) for e in energy_grid])
+                [layer_stopping.get(e, 1e-30) for e in energy_grid]
+            )
             layer_stopping_array = np.maximum(layer_stopping_array, 1e-30)
 
             layer_itrans = Transport._calculate_itrans_single_layer(
@@ -1650,22 +2165,20 @@ class Transport(object):
                 layer_atom_density,
                 n_angular_bins,
                 num_vol_groups,
-                dea
+                dea,
             )
 
             itrans_cumulative = Transport._compose_itrans_matrices(
-                itrans_cumulative, layer_itrans)
+                itrans_cumulative, layer_itrans
+            )
 
         source_isotopes = []
         for zaid, faq in source_atom_fractions.items():
-            alam, alpha_spectrum = get_decay_spectrum(
-                zaid, data_dir=decay_data_dir)
+            alam, alpha_spectrum = get_decay_spectrum(zaid, data_dir=decay_data_dir)
             if alam > 0 and alpha_spectrum:
-                source_isotopes.append({
-                    'alam': alam,
-                    'faq': faq,
-                    'alpha_lines': alpha_spectrum
-                })
+                source_isotopes.append(
+                    {"alam": alam, "faq": faq, "alpha_lines": alpha_spectrum}
+                )
 
         GEOMETRIC_FACTOR_BC = 0.125
         astbc = np.zeros(num_vol_groups)
@@ -1675,10 +2188,10 @@ class Transport(object):
         p_base = (1.0 / scxa[:-1] + 1.0 / scxa[1:]) * (dea / 2.0)
 
         for isotope in source_isotopes:
-            fact = isotope['alam'] * isotope['faq'] * GEOMETRIC_FACTOR_BC
+            fact = isotope["alam"] * isotope["faq"] * GEOMETRIC_FACTOR_BC
             p_iso = fact * p_base
 
-            for eala, fal in isotope['alpha_lines']:
+            for eala, fal in isotope["alpha_lines"]:
                 eala = min(eala, max_alpha_energy)
                 fm = np.zeros(num_vol_groups)
                 idx = np.searchsorted(energy_grid, eala) - 1
@@ -1693,14 +2206,14 @@ class Transport(object):
                 source_term = fal * p_iso * fm
                 safe_indices = np.minimum(itrans_cumulative, num_vol_groups)
                 req_energies = energy_grid[safe_indices]
-                can_penetrate = (eala >= req_energies)
-                angular_factor = np.sum(
-                    d_omega[:, np.newaxis] * can_penetrate, axis=0)
+                can_penetrate = eala >= req_energies
+                angular_factor = np.sum(d_omega[:, np.newaxis] * can_penetrate, axis=0)
                 astbc += source_term * angular_factor
 
         return {
             (energy_grid[m] + energy_grid[m + 1]) / 2.0: astbc[m]
-            for m in range(num_vol_groups) if astbc[m] > 0
+            for m in range(num_vol_groups)
+            if astbc[m] > 0
         }
 
     @staticmethod
@@ -1735,23 +2248,23 @@ class Transport(object):
                 - neutron_energy_bins: list
                 - spectrum_layers: list - Per-layer spectra
         """
-        an_xs_data_dir = config.get('an_xs_data_dir')
-        stopping_power_data_dir = config.get('stopping_power_data_dir')
-        decay_data_dir = config.get('decay_data_dir')
-        n_angular_bins = config.get('n_angular_bins', 40)
-        neutron_energy_bins = config.get('neutron_energy_bins')
+        an_xs_data_dir = config.get("an_xs_data_dir")
+        stopping_power_data_dir = config.get("stopping_power_data_dir")
+        decay_data_dir = config.get("decay_data_dir")
+        n_angular_bins = config.get("n_angular_bins", 40)
+        neutron_energy_bins = config.get("neutron_energy_bins")
 
-        calculate_gammas = config.get('calculate_gammas', True)
-        gamma_data_dir = config.get('gamma_data_dir')
+        calculate_gammas = config.get("calculate_gammas", True)
+        gamma_data_dir = config.get("gamma_data_dir")
 
-        num_alpha_groups = config.get('num_alpha_groups', 15000)
-        min_alpha_energy = config.get('min_alpha_energy', 1e-11)
-        max_alpha_energy = config.get('max_alpha_energy', 15)
+        num_alpha_groups = config.get("num_alpha_groups", 15000)
+        min_alpha_energy = config.get("min_alpha_energy", 1e-11)
+        max_alpha_energy = config.get("max_alpha_energy", 15)
 
-        source_matdef = config['source_matdef']
-        source_density = config['source_density']
-        target_matdef = config['target_matdef']
-        intermediate_layers = config['intermediate_layers']
+        source_matdef = config["source_matdef"]
+        source_density = config["source_density"]
+        target_matdef = config["target_matdef"]
+        intermediate_layers = config["intermediate_layers"]
 
         first_layer = intermediate_layers[0]
         last_layer = intermediate_layers[-1]
@@ -1762,10 +2275,11 @@ class Transport(object):
             stopping_power_data_dir=stopping_power_data_dir,
             decay_data_dir=decay_data_dir,
             min_alpha_energy=min_alpha_energy,
-            max_alpha_energy=max_alpha_energy
+            max_alpha_energy=max_alpha_energy,
         )
-        ab_alpha_list = [[energy, intensity]
-                         for energy, intensity in ab_alpha_dict.items()]
+        ab_alpha_list = [
+            [energy, intensity] for energy, intensity in ab_alpha_dict.items()
+        ]
 
         bc_alpha_dict = Transport._calculate_bc_spectrum_volumetric(
             source_matdef=source_matdef,
@@ -1775,13 +2289,15 @@ class Transport(object):
             decay_data_dir=decay_data_dir,
             n_angular_bins=n_angular_bins,
             min_alpha_energy=min_alpha_energy,
-            max_alpha_energy=max_alpha_energy
+            max_alpha_energy=max_alpha_energy,
         )
-        bc_alpha_list = [[energy, intensity]
-                         for energy, intensity in bc_alpha_dict.items()]
+        bc_alpha_list = [
+            [energy, intensity] for energy, intensity in bc_alpha_dict.items()
+        ]
 
         results_ab_b = Transport.beam_problem(
-            ab_alpha_list, first_layer['matdef'],
+            ab_alpha_list,
+            first_layer["matdef"],
             num_alpha_groups=num_alpha_groups,
             min_alpha_energy=min_alpha_energy,
             max_alpha_energy=max_alpha_energy,
@@ -1789,16 +2305,17 @@ class Transport(object):
             an_xs_data_dir=an_xs_data_dir,
             stopping_power_data_dir=stopping_power_data_dir,
             calculate_gammas=calculate_gammas,
-            gamma_data_dir=gamma_data_dir
+            gamma_data_dir=gamma_data_dir,
         )
-        yield_ab_b = results_ab_b['neutron_yield']
-        spectrum_ab_b = results_ab_b['neutron_spectrum']
-        en_bins = results_ab_b['neutron_energy_bins']
-        gamma_yield_ab_b = results_ab_b.get('gamma_yield', 0.0)
-        gamma_lines_ab_b = results_ab_b.get('gamma_lines', [])
+        yield_ab_b = results_ab_b["neutron_yield"]
+        spectrum_ab_b = results_ab_b["neutron_spectrum"]
+        en_bins = results_ab_b["neutron_energy_bins"]
+        gamma_yield_ab_b = results_ab_b.get("gamma_yield", 0.0)
+        gamma_lines_ab_b = results_ab_b.get("gamma_lines", [])
 
         results_bc_b = Transport.beam_problem(
-            bc_alpha_list, last_layer['matdef'],
+            bc_alpha_list,
+            last_layer["matdef"],
             num_alpha_groups=num_alpha_groups,
             min_alpha_energy=min_alpha_energy,
             max_alpha_energy=max_alpha_energy,
@@ -1806,15 +2323,16 @@ class Transport(object):
             an_xs_data_dir=an_xs_data_dir,
             stopping_power_data_dir=stopping_power_data_dir,
             calculate_gammas=calculate_gammas,
-            gamma_data_dir=gamma_data_dir
+            gamma_data_dir=gamma_data_dir,
         )
-        yield_bc_b = results_bc_b['neutron_yield']
-        spectrum_bc_b = results_bc_b['neutron_spectrum']
-        gamma_yield_bc_b = results_bc_b.get('gamma_yield', 0.0)
-        gamma_lines_bc_b = results_bc_b.get('gamma_lines', [])
+        yield_bc_b = results_bc_b["neutron_yield"]
+        spectrum_bc_b = results_bc_b["neutron_spectrum"]
+        gamma_yield_bc_b = results_bc_b.get("gamma_yield", 0.0)
+        gamma_lines_bc_b = results_bc_b.get("gamma_lines", [])
 
         results_bc_c = Transport.beam_problem(
-            bc_alpha_list, target_matdef,
+            bc_alpha_list,
+            target_matdef,
             num_alpha_groups=num_alpha_groups,
             min_alpha_energy=min_alpha_energy,
             max_alpha_energy=max_alpha_energy,
@@ -1822,12 +2340,12 @@ class Transport(object):
             an_xs_data_dir=an_xs_data_dir,
             stopping_power_data_dir=stopping_power_data_dir,
             calculate_gammas=calculate_gammas,
-            gamma_data_dir=gamma_data_dir
+            gamma_data_dir=gamma_data_dir,
         )
-        yield_bc_c = results_bc_c['neutron_yield']
-        spectrum_bc_c = results_bc_c['neutron_spectrum']
-        gamma_yield_bc_c = results_bc_c.get('gamma_yield', 0.0)
-        gamma_lines_bc_c = results_bc_c.get('gamma_lines', [])
+        yield_bc_c = results_bc_c["neutron_yield"]
+        spectrum_bc_c = results_bc_c["neutron_spectrum"]
+        gamma_yield_bc_c = results_bc_c.get("gamma_yield", 0.0)
+        gamma_lines_bc_c = results_bc_c.get("gamma_lines", [])
 
         yield_per_layer = []
         spectrum_per_layer = []
@@ -1835,7 +2353,7 @@ class Transport(object):
         gamma_lines_per_layer = []
 
         for i in range(len(intermediate_layers)):
-            layer_matdef = intermediate_layers[i]['matdef']
+            layer_matdef = intermediate_layers[i]["matdef"]
 
             if i == 0:
                 yield_entering = yield_ab_b
@@ -1851,12 +2369,14 @@ class Transport(object):
                     decay_data_dir=decay_data_dir,
                     n_angular_bins=n_angular_bins,
                     min_alpha_energy=min_alpha_energy,
-                    max_alpha_energy=max_alpha_energy
+                    max_alpha_energy=max_alpha_energy,
                 )
-                entering_alpha_list = [[e, inten]
-                                       for e, inten in entering_alpha_dict.items()]
+                entering_alpha_list = [
+                    [e, inten] for e, inten in entering_alpha_dict.items()
+                ]
                 results_entering = Transport.beam_problem(
-                    entering_alpha_list, layer_matdef,
+                    entering_alpha_list,
+                    layer_matdef,
                     num_alpha_groups=num_alpha_groups,
                     min_alpha_energy=min_alpha_energy,
                     max_alpha_energy=max_alpha_energy,
@@ -1864,12 +2384,12 @@ class Transport(object):
                     an_xs_data_dir=an_xs_data_dir,
                     stopping_power_data_dir=stopping_power_data_dir,
                     calculate_gammas=calculate_gammas,
-                    gamma_data_dir=gamma_data_dir
+                    gamma_data_dir=gamma_data_dir,
                 )
-                yield_entering = results_entering['neutron_yield']
-                spectrum_entering = results_entering['neutron_spectrum']
-                gamma_yield_entering = results_entering.get('gamma_yield', 0.0)
-                gamma_lines_entering = results_entering.get('gamma_lines', [])
+                yield_entering = results_entering["neutron_yield"]
+                spectrum_entering = results_entering["neutron_spectrum"]
+                gamma_yield_entering = results_entering.get("gamma_yield", 0.0)
+                gamma_lines_entering = results_entering.get("gamma_lines", [])
 
             if i == len(intermediate_layers) - 1:
                 yield_exiting = yield_bc_b
@@ -1880,17 +2400,19 @@ class Transport(object):
                 exiting_alpha_dict = Transport._calculate_bc_spectrum_volumetric(
                     source_matdef=source_matdef,
                     source_density=source_density,
-                    intermediate_layers=intermediate_layers[:i + 1],
+                    intermediate_layers=intermediate_layers[: i + 1],
                     stopping_power_data_dir=stopping_power_data_dir,
                     decay_data_dir=decay_data_dir,
                     n_angular_bins=n_angular_bins,
                     min_alpha_energy=min_alpha_energy,
-                    max_alpha_energy=max_alpha_energy
+                    max_alpha_energy=max_alpha_energy,
                 )
-                exiting_alpha_list = [[e, inten]
-                                      for e, inten in exiting_alpha_dict.items()]
+                exiting_alpha_list = [
+                    [e, inten] for e, inten in exiting_alpha_dict.items()
+                ]
                 results_exiting = Transport.beam_problem(
-                    exiting_alpha_list, layer_matdef,
+                    exiting_alpha_list,
+                    layer_matdef,
                     num_alpha_groups=num_alpha_groups,
                     min_alpha_energy=min_alpha_energy,
                     max_alpha_energy=max_alpha_energy,
@@ -1898,12 +2420,12 @@ class Transport(object):
                     an_xs_data_dir=an_xs_data_dir,
                     stopping_power_data_dir=stopping_power_data_dir,
                     calculate_gammas=calculate_gammas,
-                    gamma_data_dir=gamma_data_dir
+                    gamma_data_dir=gamma_data_dir,
                 )
-                yield_exiting = results_exiting['neutron_yield']
-                spectrum_exiting = results_exiting['neutron_spectrum']
-                gamma_yield_exiting = results_exiting.get('gamma_yield', 0.0)
-                gamma_lines_exiting = results_exiting.get('gamma_lines', [])
+                yield_exiting = results_exiting["neutron_yield"]
+                spectrum_exiting = results_exiting["neutron_spectrum"]
+                gamma_yield_exiting = results_exiting.get("gamma_yield", 0.0)
+                gamma_lines_exiting = results_exiting.get("gamma_lines", [])
 
             net_yield_in_layer = yield_entering - yield_exiting
             yield_per_layer.append(net_yield_in_layer)
@@ -1927,7 +2449,9 @@ class Transport(object):
                 net = dict_entering.get(e, 0.0) - dict_exiting.get(e, 0.0)
                 if net > 1e-20:
                     net_lines_dict[e] = net
-            gamma_lines_per_layer.append(_gamma_line_pairs(sorted(net_lines_dict.items())))
+            gamma_lines_per_layer.append(
+                _gamma_line_pairs(sorted(net_lines_dict.items()))
+            )
 
         an_yield = yield_bc_c + sum(yield_per_layer)
 
@@ -1952,25 +2476,30 @@ class Transport(object):
             gamma_yield_total = gamma_yield_bc_c + sum(gamma_yield_per_layer)
 
         results = {
-            'an_yield': float(an_yield),
-            'yield_target': float(yield_bc_c),
-            'yield_layers': [
-                float(y) for y in yield_per_layer],
-            'yield_ab_b': float(yield_ab_b),
-            'yield_bc_b': float(yield_bc_b),
-            'yield_bc_c': float(yield_bc_c),
-            'an_spectrum': normalized_spectrum.tolist() if normalized_spectrum is not None else None,
-            'an_spectrum_absolute': total_spectrum.tolist() if total_spectrum is not None else None,
-            'spectrum_energy_bins': en_bins.tolist() if en_bins is not None else None,
-            'neutron_energy_bins': en_bins.tolist() if en_bins is not None else None,
-            'spectrum_layers': [
-                s.tolist() if s is not None else None for s in spectrum_per_layer]}
+            "an_yield": float(an_yield),
+            "yield_target": float(yield_bc_c),
+            "yield_layers": [float(y) for y in yield_per_layer],
+            "yield_ab_b": float(yield_ab_b),
+            "yield_bc_b": float(yield_bc_b),
+            "yield_bc_c": float(yield_bc_c),
+            "an_spectrum": normalized_spectrum.tolist()
+            if normalized_spectrum is not None
+            else None,
+            "an_spectrum_absolute": total_spectrum.tolist()
+            if total_spectrum is not None
+            else None,
+            "spectrum_energy_bins": en_bins.tolist() if en_bins is not None else None,
+            "neutron_energy_bins": en_bins.tolist() if en_bins is not None else None,
+            "spectrum_layers": [
+                s.tolist() if s is not None else None for s in spectrum_per_layer
+            ],
+        }
 
         if calculate_gammas:
-            results['gamma_yield'] = float(gamma_yield_total)
-            results['gamma_yield_target'] = float(gamma_yield_bc_c)
-            results['gamma_yield_layers'] = [float(gy) for gy in gamma_yield_per_layer]
-            results['gamma_lines_target'] = _gamma_line_pairs(gamma_lines_bc_c)
+            results["gamma_yield"] = float(gamma_yield_total)
+            results["gamma_yield_target"] = float(gamma_yield_bc_c)
+            results["gamma_yield_layers"] = [float(gy) for gy in gamma_yield_per_layer]
+            results["gamma_lines_target"] = _gamma_line_pairs(gamma_lines_bc_c)
 
             final_lines_dict = defaultdict(float)
             for e, i in gamma_lines_bc_c:
@@ -1980,7 +2509,7 @@ class Transport(object):
                 for e, i in layer_lines:
                     final_lines_dict[e] += i
 
-            results['gamma_lines'] = _gamma_line_pairs(sorted(final_lines_dict.items()))
+            results["gamma_lines"] = _gamma_line_pairs(sorted(final_lines_dict.items()))
 
         return results
 
@@ -2009,7 +2538,8 @@ class Transport(object):
             atoms_per_gram = AVOGADRO_NUM / atomic_mass * wtfrac
 
             a_per_sec_per_atom, alpha_spectrum = get_decay_spectrum(
-                zaid, data_dir=decay_data_dir)
+                zaid, data_dir=decay_data_dir
+            )
 
             for line in alpha_spectrum:
                 e = line[0]

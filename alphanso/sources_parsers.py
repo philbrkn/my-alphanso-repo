@@ -1,11 +1,12 @@
-import re
-import os
 import logging
-import numpy as np
+import os
+import re
 from typing import Dict, List, Optional, Tuple, Union
 
-from .constants import ALPH_MASS, ANEUT_MASS, AMU_TO_MEV, ZALP, ALPH
+import numpy as np
+
 from .atomic_data_loader import get_atomic_mass as get_atomic_mass_from_db
+from .constants import ALPH, ALPH_MASS, AMU_TO_MEV, ANEUT_MASS, ZALP
 
 logger = logging.getLogger(__name__)
 
@@ -39,11 +40,9 @@ def _calculate_q_value(target_zaid: int, product_zaid: int) -> Optional[float]:
     return q_value
 
 
-def get_sources_an_xs(z: int,
-                      a: int,
-                      symbol: str,
-                      data_dir: Optional[os.PathLike] = None) -> Dict[float,
-                                                                      float]:
+def get_sources_an_xs(
+    z: int, a: int, symbol: str, data_dir: Optional[os.PathLike] = None
+) -> Dict[float, float]:
     """
     Get the (a,n) reaction cross section data for a given ZAID from SOURCES data.
 
@@ -62,8 +61,7 @@ def get_sources_an_xs(z: int,
     """
 
     if data_dir is None:
-        raise ValueError(
-            "data_dir must be provided to read SOURCES tape3 data")
+        raise ValueError("data_dir must be provided to read SOURCES tape3 data")
 
     filepath = os.path.join(str(data_dir), "tape3")
 
@@ -72,12 +70,12 @@ def get_sources_an_xs(z: int,
 
     zaid_int = z * 10000 + a * 10
 
-    header_re = re.compile(r'^\s*(\d{6,10})\b')
+    header_re = re.compile(r"^\s*(\d{6,10})\b")
 
     energy_cs_dict = {}
     found_zaid = False
 
-    with open(filepath, 'r') as f:
+    with open(filepath, "r") as f:
         for line in f:
             line = line.strip()
             if not line:
@@ -110,11 +108,13 @@ def get_sources_an_xs(z: int,
     return energy_cs_dict
 
 
-def get_sources_stopping_power(zaid: int,
-                               data_dir: Optional[os.PathLike] = None,
-                               energies: np.ndarray = None,
-                               atomic_mass: float = None) -> Dict[float,
-                                                                  float]:
+def get_sources_stopping_power(
+    zaid: int,
+    data_dir: Optional[os.PathLike] = None,
+    energies: np.ndarray = None,
+    atomic_mass: float = None,
+    coefs_override=None,
+) -> Dict[float, float]:
     """
     Get the stopping power for a given ZAID from SOURCES data.
 
@@ -142,8 +142,7 @@ def get_sources_stopping_power(zaid: int,
     """
 
     if data_dir is None:
-        raise ValueError(
-            "data_dir must be provided to read SOURCES tape2 data.")
+        raise ValueError("data_dir must be provided to read SOURCES tape2 data.")
 
     target_z = zaid // 1000
     filepath = os.path.join(str(data_dir), "tape2")
@@ -151,8 +150,8 @@ def get_sources_stopping_power(zaid: int,
     if not os.path.exists(filepath):
         raise FileNotFoundError(f"File not found: {filepath}.")
 
-    zaid_re = re.compile(r'^\s*(\d+)\s+')
-    number_re = re.compile(r'[-+]?\d*\.\d+(?:[eE][-+]?\d+)?|[-+]?\d+')
+    zaid_re = re.compile(r"^\s*(\d+)\s+")
+    number_re = re.compile(r"[-+]?\d*\.\d+(?:[eE][-+]?\d+)?|[-+]?\d+")
 
     header_line = None
     buffer = []
@@ -160,10 +159,10 @@ def get_sources_stopping_power(zaid: int,
     in_data_section = False
 
     try:
-        with open(filepath, 'r') as f:
+        with open(filepath, "r") as f:
             for line in f:
                 if not in_data_section:
-                    if line.strip().startswith('1 0.9661'):
+                    if line.strip().startswith("1 0.9661"):
                         in_data_section = True
                     else:
                         continue
@@ -185,21 +184,27 @@ def get_sources_stopping_power(zaid: int,
                         buffer.append(line)
 
         if not found_zaid:
-            raise ValueError(
-                f"ZAID {zaid} (Z={target_z}) not found in tape2 file")
+            raise ValueError(f"ZAID {zaid} (Z={target_z}) not found in tape2 file")
 
-        data_string = ' '.join(buffer)
+        data_string = " ".join(buffer)
         data_strings = number_re.findall(data_string)
 
-        try:
-            coeffs = np.array([float(ds) for ds in data_strings])
-        except ValueError as e:
-            raise ValueError(
-                f"Error parsing coefficient values for ZAID {zaid}: {e}.")
+        if coefs_override is not None:
+            tapes_coeffs = np.array([float(ds) for ds in data_strings])
+            zaid = tapes_coeffs[0]
+            coeffs = np.concatenate(([zaid], coefs_override))
+        else:
+            try:
+                coeffs = np.array([float(ds) for ds in data_strings])
+            except ValueError as e:
+                raise ValueError(
+                    f"Error parsing coefficient values for ZAID {zaid}: {e}."
+                )
 
-        if len(coeffs) < 9:
-            raise ValueError(
-                f"Insufficient coefficients for ZAID {zaid}: found {len(coeffs)}, need at least 9.")
+            if len(coeffs) < 9:
+                raise ValueError(
+                    f"Insufficient coefficients for ZAID {zaid}: found {len(coeffs)}, need at least 9."
+                )
 
         if energies is None:
             energies = np.arange(0.1, 15.1, 0.1)
@@ -234,16 +239,18 @@ def get_sources_stopping_power(zaid: int,
 
                 if energy_mev <= 30.0:
                     slow = coeffs[1] * (1e3 * energy_mev) ** coeffs[2]
-                    shigh = (coeffs[3] / energy_mev) * np.log(1.0 + \
-                             coeffs[4] / energy_mev + coeffs[5] * energy_mev)
+                    shigh = (coeffs[3] / energy_mev) * np.log(
+                        1.0 + coeffs[4] / energy_mev + coeffs[5] * energy_mev
+                    )
                     denom = slow + shigh
 
                     if denom > 0:
                         dcx += slow * shigh / denom
                 else:
                     eil = np.log(1.0 / energy_mev)
-                    arg = coeffs[6] + eil * \
-                        (coeffs[7] + coeffs[8] * eil + coeffs[9] * eil * eil)
+                    arg = coeffs[6] + eil * (
+                        coeffs[7] + coeffs[8] * eil + coeffs[9] * eil * eil
+                    )
                     dcx += np.exp(arg)
 
                 # Convert from S4C units to physical units
@@ -255,22 +262,19 @@ def get_sources_stopping_power(zaid: int,
                 stopping_power_list.append(stopping_power)
                 energy_list.append(energy_mev)
 
-            except Exception as e:
+            except Exception:
                 stopping_power_list.append(0.0)
                 energy_list.append(energy_mev)
 
         return dict(zip(energy_list, stopping_power_list))
 
     except Exception as e:
-        raise ValueError(
-            f"Error processing tape2 file for ZAID {zaid}: {str(e)}.")
+        raise ValueError(f"Error processing tape2 file for ZAID {zaid}: {str(e)}.")
 
 
-def get_sources_branching_info(zaid: str,
-                               data_dir: Optional[os.PathLike] = None) -> Tuple[float,
-                                                                                List[float],
-                                                                                Dict[float,
-                                                                                     List[float]]]:
+def get_sources_branching_info(
+    zaid: str, data_dir: Optional[os.PathLike] = None
+) -> Tuple[float, List[float], Dict[float, List[float]]]:
     """
     Get the branching information for alpha decay from SOURCES data.
 
@@ -291,19 +295,20 @@ def get_sources_branching_info(zaid: str,
     """
     if not (data_dir == "sources" or "sources" in str(data_dir)):
         raise ValueError(
-            f"data_dir must be 'sources' or contain 'sources', got: {data_dir}")
+            f"data_dir must be 'sources' or contain 'sources', got: {data_dir}"
+        )
 
     filepath = os.path.join(data_dir, "tape4")
 
     if not os.path.exists(filepath):
         raise FileNotFoundError(f"File not found: {filepath}")
 
-    zaid_re = re.compile(r'^\s*(\d{8})\b')
-    number_re = re.compile(r'[-+]?\d*\.\d+(?:[eE][-+]?\d+)?|[-+]?\d+\.?')
+    zaid_re = re.compile(r"^\s*(\d{8})\b")
+    number_re = re.compile(r"[-+]?\d*\.\d+(?:[eE][-+]?\d+)?|[-+]?\d+\.?")
 
     all_entries = []
     try:
-        with open(filepath, 'r') as f:
+        with open(filepath, "r") as f:
             lines = f.readlines()
 
         current_entry_lines = []
@@ -322,8 +327,7 @@ def get_sources_branching_info(zaid: str,
         raise ValueError(f"Error reading tape4 file: {str(e)}")
 
     target_entry = None
-    matching_entries = [
-        entry for entry in all_entries if str(zaid) in entry[0]]
+    matching_entries = [entry for entry in all_entries if str(zaid) in entry[0]]
 
     if not matching_entries:
         raise ValueError(f"ZAID {zaid} not found in tape4 file")
@@ -334,7 +338,8 @@ def get_sources_branching_info(zaid: str,
     level_definitions = target_entry[1].strip()
 
     level_tokens = re.findall(
-        r'[-+]?\d*\.\d+(?:[eE][-+]?\d+)?|[-+]?\d+\.?', level_definitions)
+        r"[-+]?\d*\.\d+(?:[eE][-+]?\d+)?|[-+]?\d+\.?", level_definitions
+    )
     numeric_vals: List[float] = []
     for tok in level_tokens:
         try:
@@ -349,8 +354,7 @@ def get_sources_branching_info(zaid: str,
         candidate_levels = numeric_vals[1:]
         if len(candidate_levels) >= 2:
             last_val = candidate_levels[-1]
-            if abs(last_val - round(last_val)
-                   ) < 1e-6 and 0 < round(last_val) <= 20:
+            if abs(last_val - round(last_val)) < 1e-6 and 0 < round(last_val) <= 20:
                 candidate_levels = candidate_levels[:-1]
         level_energies = candidate_levels
 
@@ -368,7 +372,7 @@ def get_sources_branching_info(zaid: str,
 
     table_data = []
     for line in target_entry[2:]:
-        line_content = line.split('*')[0].strip()
+        line_content = line.split("*")[0].strip()
         if not line_content:
             continue
         row_strings = number_re.findall(line_content)
@@ -385,17 +389,17 @@ def get_sources_branching_info(zaid: str,
             raw_fractions = row[1:]
 
             if len(raw_fractions) < len(level_energies):
-                branching_fractions = raw_fractions + \
-                    [0.0] * (len(level_energies) - len(raw_fractions))
+                branching_fractions = raw_fractions + [0.0] * (
+                    len(level_energies) - len(raw_fractions)
+                )
             elif len(raw_fractions) > len(level_energies):
-                branching_fractions = raw_fractions[:len(level_energies)]
+                branching_fractions = raw_fractions[: len(level_energies)]
             else:
                 branching_fractions = raw_fractions
 
             row_sum = sum(branching_fractions)
             if row_sum > 0:
-                branching_fractions = [
-                    f / row_sum for f in branching_fractions]
+                branching_fractions = [f / row_sum for f in branching_fractions]
             else:
                 branching_fractions = [1.0] + [0.0] * (len(level_energies) - 1)
 
@@ -407,11 +411,11 @@ def get_sources_branching_info(zaid: str,
 def get_sources_decay_data(
     zaid: int,
     data_dir: Optional[os.PathLike] = None,
-    decay_mode: str = 'alpha',
-    return_params: bool = False
+    decay_mode: str = "alpha",
+    return_params: bool = False,
 ) -> Union[
     Tuple[float, List[Tuple[float, float]]],
-    Tuple[float, List[Tuple[float, float]], Dict[str, float]]
+    Tuple[float, List[Tuple[float, float]], Dict[str, float]],
 ]:
     """
     Get decay data for a given ZAID from SOURCES-4C tape5 file.
@@ -440,7 +444,8 @@ def get_sources_decay_data(
 
     if not (data_dir == "sources" or "sources" in str(data_dir)):
         raise ValueError(
-            f"data_dir must be 'sources' or contain 'sources', got: {data_dir}")
+            f"data_dir must be 'sources' or contain 'sources', got: {data_dir}"
+        )
 
     filepath = os.path.join(data_dir, "tape5")
 
@@ -453,7 +458,7 @@ def get_sources_decay_data(
     a = zaid % 1000
     s4c_zaid = z * 10000 + a * 10  # e.g., 94*10000 + 238*10 = 942380
 
-    zaid_re = re.compile(r'^\s*(\d{6})\s+(\d+)\s*,')
+    zaid_re = re.compile(r"^\s*(\d{6})\s+(\d+)\s*,")
 
     found_zaid = False
     half_life = None
@@ -462,7 +467,7 @@ def get_sources_decay_data(
     alpha_intensities = []
 
     try:
-        with open(filepath, 'r') as f:
+        with open(filepath, "r") as f:
             lines = f.readlines()
 
         i = 0
@@ -515,14 +520,17 @@ def get_sources_decay_data(
                             branching_ratio = 1.0 - sf_branching
                         else:
                             raise ValueError(
-                                f"Expected 2, 5, or 6 parameters, got {len(params)} for ZAID {zaid}")
+                                f"Expected 2, 5, or 6 parameters, got {len(params)} for ZAID {zaid}"
+                            )
 
-                        half_life = np.log(
-                            2) / decay_constant if decay_constant > 0 else 0.0
+                        half_life = (
+                            np.log(2) / decay_constant if decay_constant > 0 else 0.0
+                        )
                     else:
                         if len(params) < 2:
                             raise ValueError(
-                                f"Could not parse decay parameters for ZAID {zaid}")
+                                f"Could not parse decay parameters for ZAID {zaid}"
+                            )
                         half_life = params[0]
                         branching_ratio = params[1]
                         sf_branching = 0.0
@@ -543,8 +551,7 @@ def get_sources_decay_data(
                             if j + 1 < len(all_values):
                                 energy = all_values[j]
                                 intensity = all_values[j + 1]
-                                alpha_spectrum_discrete.append(
-                                    (energy, intensity))
+                                alpha_spectrum_discrete.append((energy, intensity))
                         alpha_intensities = alpha_spectrum_discrete
                     else:
                         alpha_intensities = all_values[:num_bins]
@@ -564,16 +571,17 @@ def get_sources_decay_data(
         if half_life > 0 and decay_constant == 0.0:
             decay_constant = np.log(2) / half_life
 
-        if isinstance(
-            alpha_intensities,
-            list) and len(alpha_intensities) > 0 and isinstance(
-            alpha_intensities[0],
-                tuple):
+        if (
+            isinstance(alpha_intensities, list)
+            and len(alpha_intensities) > 0
+            and isinstance(alpha_intensities[0], tuple)
+        ):
             alpha_spectrum = alpha_intensities
         else:
             if len(alpha_intensities) != num_bins:
                 raise ValueError(
-                    f"Expected {num_bins} intensity values but found {len(alpha_intensities)} for ZAID {zaid}")
+                    f"Expected {num_bins} intensity values but found {len(alpha_intensities)} for ZAID {zaid}"
+                )
 
             energy_max = 15.0
             energy_step = energy_max / num_bins
@@ -584,24 +592,24 @@ def get_sources_decay_data(
                 alpha_spectrum.append((energy, intensity))
 
         params_dict = {
-            'decay_constant': decay_constant,
-            'alpha_branching': branching_ratio,
-            'sf_branching': sf_branching,
-            'nubar': nubar,
-            'watt_a': watt_a,
-            'watt_b': watt_b,
-            'dn_branching': dn_branching,
-            'half_life': half_life
+            "decay_constant": decay_constant,
+            "alpha_branching": branching_ratio,
+            "sf_branching": sf_branching,
+            "nubar": nubar,
+            "watt_a": watt_a,
+            "watt_b": watt_b,
+            "dn_branching": dn_branching,
+            "half_life": half_life,
         }
 
-        if decay_mode == 'alpha':
+        if decay_mode == "alpha":
             alpha_decay_strength = decay_constant * branching_ratio
             if return_params:
                 return alpha_decay_strength, alpha_spectrum, params_dict
             else:
                 return alpha_decay_strength, alpha_spectrum
 
-        elif decay_mode == 'sf':
+        elif decay_mode == "sf":
             if sf_branching == 0.0 or nubar == 0.0:
                 if return_params:
                     return 0.0, [], params_dict
@@ -610,7 +618,8 @@ def get_sources_decay_data(
 
             if watt_a <= 0.0 or watt_b <= 0.0:
                 logger.warning(
-                    f"ZAID {zaid} has SF branching but invalid Watt parameters (a={watt_a}, b={watt_b}).")
+                    f"ZAID {zaid} has SF branching but invalid Watt parameters (a={watt_a}, b={watt_b})."
+                )
                 if return_params:
                     return 0.0, [], params_dict
                 else:
@@ -625,11 +634,11 @@ def get_sources_decay_data(
 
         else:
             raise ValueError(
-                f"Unknown decay_mode: {decay_mode}. Must be 'alpha' or 'sf'")
+                f"Unknown decay_mode: {decay_mode}. Must be 'alpha' or 'sf'"
+            )
 
     except Exception as e:
-        raise ValueError(
-            f"Error processing tape5 file for ZAID {zaid}: {str(e)}.")
+        raise ValueError(f"Error processing tape5 file for ZAID {zaid}: {str(e)}.")
 
 
 def _extract_fortran_floats(text: str) -> List[float]:
@@ -640,14 +649,14 @@ def _extract_fortran_floats(text: str) -> List[float]:
     notation without the 'e' (e.g., 1.2345+00).
     Also handles concatenated numbers like '4.5442e+008.8811e+00' with no spaces.
     """
-    split_pattern = re.compile(r'(?<=[+-]\d{2})(?=\d+\.)')
-    text = split_pattern.sub(' ', text)
+    split_pattern = re.compile(r"(?<=[+-]\d{2})(?=\d+\.)")
+    text = split_pattern.sub(" ", text)
 
-    std_pattern = re.compile(r'[-+]?\d+\.\d*[eE][+-]?\d+')
+    std_pattern = re.compile(r"[-+]?\d+\.\d*[eE][+-]?\d+")
 
-    fortran_pattern = re.compile(r'[-+]?\d+\.\d*[+-]\d{1,3}')
+    fortran_pattern = re.compile(r"[-+]?\d+\.\d*[+-]\d{1,3}")
 
-    simple_pattern = re.compile(r'[-+]?\d+\.\d*')
+    simple_pattern = re.compile(r"[-+]?\d+\.\d*")
 
     all_matches = []
 
@@ -671,8 +680,7 @@ def _extract_fortran_floats(text: str) -> List[float]:
 
     numbers: List[float] = []
     for tok in tokens:
-        if ('e' not in tok and 'E' not in tok) and re.search(
-                r"\d\.\d+[+-]\d+$", tok):
+        if ("e" not in tok and "E" not in tok) and re.search(r"\d\.\d+[+-]\d+$", tok):
             tok = re.sub(r"([0-9]\.[0-9]+)([+-]\d+)$", r"\1e\2", tok)
         try:
             numbers.append(float(tok))
