@@ -16,7 +16,13 @@ from .parsers import (
     get_gamma_cascade_info,
     get_tape2_coeffs,
 )
-from .sensitivity import deps_dc_electronic, gather, link1_grid, link1_sp_grid
+from .sensitivity import (
+    deps_dc_electronic,
+    gather,
+    gather_group_sigma,
+    link1_grid,
+    link1_sp_grid,
+)
 from .utils import (
     get_composite_stopping,
     matdef_to_zaids,
@@ -996,7 +1002,11 @@ class Transport(object):
             # verify the alignment, so S and C can never be silently permuted.
             ee_cs = sens.grid_E
             cx = np.array([t_data["an_xs_binned"][k] for k in ee_cs])
-            out[zaid] = {"energies": ee_cs, "xs": cx, "dQ_dsigma_hat": sens.on_grid(ee_cs)}
+            out[zaid] = {
+                "energies": ee_cs,
+                "xs": cx,
+                "dQ_dsigma_hat": sens.on_grid(ee_cs),
+            }
         return out
 
     @staticmethod
@@ -1172,6 +1182,148 @@ class Transport(object):
                 "dQ_dc": dqdc,
             }
         return out
+
+    @staticmethod
+    def beam_problem_group_sensitivity(
+        energies,
+        matdef,
+        cov_edges_MeV,
+        data_dir=None,
+        num_alpha_groups=None,
+        min_alpha_energy=None,
+        max_alpha_energy=None,
+        neutron_energy_bins=None,
+        an_xs_data_dir=None,
+        stopping_power_data_dir=None,
+    ):
+        """
+        dQ/dsigma_hat for each target's (alpha,n) cross-section table.
+        Returns dict keyed by target ZAID:
+            { zaid: {'energies': ee_cs, 'xs': cx_cs, 'dQ_dsigma_hat': vector} }
+        Differentiation is w.r.t. the BINNED table (an_xs_binned on `ebins`),
+        which is what the integrator sees.
+        """
+        if num_alpha_groups is None:
+            num_alpha_groups = 15000
+        if min_alpha_energy is None:
+            min_alpha_energy = 1e-11
+        if max_alpha_energy is None:
+            max_alpha_energy = 15
+        ebins = np.linspace(min_alpha_energy, max_alpha_energy, num_alpha_groups + 1)
+        if neutron_energy_bins is None:
+            neutron_energy_bins = np.linspace(15.0, 0.0, 101)
+
+        mass_fractions, atom_fractions = matdef_to_zaids(matdef)
+        # print(f"mass fractions {mass_fractions}, atom_fractions {atom_fractions}")
+
+        stopping_data_source = (
+            stopping_power_data_dir if stopping_power_data_dir is not None else data_dir
+        )
+        an_xs_data_source = an_xs_data_dir if an_xs_data_dir is not None else data_dir
+
+        stopping_power = get_composite_stopping(mass_fractions, stopping_data_source)
+        stopping_binned = rebin_xs(stopping_power, ebins, extrapolate=True)
+
+        # ---- identical target setup (no gamma) ----
+        target_data_list = []
+        for zaid, afrac in atom_fractions.items():
+            an_xs_data = get_an_xs(zaid, an_xs_data_source)
+            if an_xs_data is None:
+                continue
+            an_xs_binned = rebin_xs(an_xs_data, ebins)
+            target_mass_amu = atomic_data.get_atomic_mass(zaid)
+            if target_mass_amu is None:
+                continue
+            z = zaid // 1000
+            a = zaid % 1000
+            product_zaid = (z + 2) * 1000 + (a + 3)
+            product_mass = atomic_data.get_atomic_mass(product_zaid)
+            if product_mass is None:
+                continue
+            q_value, level_energies, branching_data = get_branching_info(
+                zaid, an_xs_data_source
+            )
+            if (
+                q_value is None
+                or level_energies is None
+                or branching_data is None
+                or len(level_energies) == 0
+            ):
+                continue
+            target_data_list.append(
+                {
+                    "zaid": zaid,
+                    "afrac": afrac,
+                    "an_xs_binned": an_xs_binned,
+                    "target_mass_amu": target_mass_amu,
+                    "product_mass": product_mass,
+                    "q_value": q_value,
+                    "level_energies": level_energies,
+                    "branching_data": branching_data,
+                    "energy_keys": sorted(branching_data.keys()),
+                }
+            )
+
+        # ---- worker: same filter, returns sensitivity vector ----
+        def _worker(e, intensity, t_data):
+            if e < min(t_data["energy_keys"]):
+                return None
+            valid_levels = []
+            for level_energy in t_data["level_energies"]:
+                q_eff = t_data["q_value"] - level_energy
+                if q_eff < 0:
+                    threshold = (
+                        -q_eff
+                        * (ANEUT_MASS + t_data["product_mass"])
+                        / t_data["target_mass_amu"]
+                    )
+                else:
+                    threshold = 0
+                if e >= threshold and 0 <= level_energy < 50:
+                    valid_levels.append(level_energy)
+            if not valid_levels:
+                return None
+
+            scale = t_data["afrac"] * intensity
+            p, _, _, _, grid = Transport._integrate_over_ebins(
+                e,
+                neutron_energy_bins,
+                t_data["an_xs_binned"],
+                stopping_binned,
+                t_data["branching_data"],
+                valid_levels,
+                t_data["q_value"],
+                t_data["product_mass"],
+                t_data["target_mass_amu"],
+                t_data["energy_keys"],
+                quadrature="trapezoid",
+                return_grid_weights=True,
+            )
+            g1 = link1_grid(grid)
+            # sens = gather(grid, g1) * scale  # labeled, carries ee_cs
+            sens = gather_group_sigma(grid, g1, cov_edges_MeV) * scale
+            return {"zaid": t_data["zaid"], "sens": sens, "p": p * scale}
+
+        # ---- reduce: sum per target ZAID over all lines ----
+        accum = {}  # zaid -> summed Sensitivity (grid check happens on each +=)
+        futures = []
+        with ThreadPoolExecutor() as pool:
+            for e_i_pair in energies:
+                e, intensity = e_i_pair[0], e_i_pair[1]
+                if intensity == 0:
+                    continue
+                for t_data in target_data_list:
+                    futures.append(pool.submit(_worker, e, intensity, t_data))
+
+        sens_acc, q_acc = {}, {}
+        for future in futures:
+            r = future.result()
+            if r is None:
+                continue
+            z = r["zaid"]
+            sens_acc[z] = r["sens"] if z not in sens_acc else sens_acc[z] + r["sens"]
+            q_acc[z] = r["p"] if z not in q_acc else q_acc[z] + r["p"]
+        return {"sens": sens_acc, "Q_zaid": q_acc, "Q_total": sum(q_acc.values())}
 
     @staticmethod
     def homogeneous_problem(

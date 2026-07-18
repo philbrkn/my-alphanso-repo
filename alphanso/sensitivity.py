@@ -160,3 +160,18 @@ def deps_dc_electronic(E, c):
     d[:, 4] = eps**2 / shigh**2 * c3 / arg  # Eq 72
     d[(E <= 0) | (E > 30.0)] = 0.0  # Eqs 73-76 branch: zero here
     return d
+
+
+# 0/1 group membership gather onto a covariance mesh, with sigma folded in
+# per node (ENDF LB=5 defines F relative to POINTWISE sigma, not a group mean).
+# Returns (1/scale) * sum_{m in g} (dQ/dsigma_m) * sigma(E_m), i.e. Q-units.
+def gather_group_sigma(grid, dQ_grid, edges_MeV):
+    out = np.zeros(len(edges_MeV) - 1)
+    E = grid["e_grid"]
+    sig_b = grid["cs_edge"] / 1e-24  # cm^2 -> barns
+    inside = (E >= edges_MeV[0]) & (E <= edges_MeV[-1])
+    Em = E[inside]
+    contrib = dQ_grid[inside] * sig_b[inside]
+    p = np.clip(np.searchsorted(edges_MeV, Em, "right") - 1, 0, len(edges_MeV) - 2)
+    np.add.at(out, p, contrib)  # whole node, no tent split
+    return out
