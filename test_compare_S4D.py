@@ -12,6 +12,7 @@ from alphanso.parsers import (
     get_an_xs,
     get_branching_info,
     get_decay_spectrum,
+    get_tape2_coeffs,
 )
 from alphanso.transport import Transport
 from alphanso.utils import get_composite_stopping, matdef_to_zaids, rebin_xs
@@ -133,121 +134,125 @@ def yield_total(sp, t, energies):
     return Q
 
 
-# # ===================== TABLE 4 =====================
-# print("TABLE 4  (n/cm^3/s)")
-# print(f"{'combo':>4} {'alphanso':>18} {'Favorite':>13} {'rel':>9}")
-# tot = ftot = 0.0
-# for z in (94239, 94240):
-#     q = Q_of(z)
-#     f = FAV_Q[z]
-#     tot += q
-#     ftot += f
-#     print(f"Pu-{z % 1000}/O-17 {q:13.5e} {f:13.5e} {(q - f) / f:9.2e}")
-# print(f"{'total':>11} {tot:13.5e} {ftot:13.5e} {(tot - ftot) / ftot:9.2e}\n")
+if __name__ == "__main__":
+    # # ===================== TABLE 4 =====================
+    # print("TABLE 4  (n/cm^3/s)")
+    # print(f"{'combo':>4} {'alphanso':>18} {'Favorite':>13} {'rel':>9}")
+    # tot = ftot = 0.0
+    # for z in (94239, 94240):
+    #     q = Q_of(z)
+    #     f = FAV_Q[z]
+    #     tot += q
+    #     ftot += f
+    #     print(f"Pu-{z % 1000}/O-17 {q:13.5e} {f:13.5e} {(q - f) / f:9.2e}")
+    # print(f"{'total':>11} {tot:13.5e} {ftot:13.5e} {(tot - ftot) / ftot:9.2e}\n")
 
-# ================== TABLES 5 / 6 ===================
-for z, tbl in ((94239, 5), (94240, 6)):
-    E, dQ = sens_of(z)
-    E, dQ = np.asarray(E), np.asarray(dQ) * RHO  # -> n/cm^3/s per barn
-    nz = np.where(np.abs(dQ) > 1e-12)[0]
-    print(f"TABLE {tbl}  Pu-{z % 1000}/O-17   dQ/dsigma_hat  ({len(nz)} nonzero)")
-    print(f"{'p':>5} {'E(MeV)':>9} {'dQ/dsig_hat':>14}")
-    for p in nz:
-        print(f"{p:5d} {E[p]:9.4f} {dQ[p]:14.5e}")
-    print()
+    # ================== TABLES 5 / 6 ===================
+    for z, tbl in ((94239, 5), (94240, 6)):
+        E, dQ = sens_of(z)
+        E, dQ = np.asarray(E), np.asarray(dQ) * RHO  # -> n/cm^3/s per barn
+        nz = np.where(np.abs(dQ) > 1e-12)[0]
+        print(f"TABLE {tbl}  Pu-{z % 1000}/O-17   dQ/dsigma_hat  ({len(nz)} nonzero)")
+        print(f"{'p':>5} {'E(MeV)':>9} {'dQ/dsig_hat':>14}")
+        for p in nz:
+            print(f"{p:5d} {E[p]:9.4f} {dQ[p]:14.5e}")
+        print()
 
-# ============ central-difference spot-check ============
-print("CD spot-check (n/s/g per barn, pre-RHO)")
-for z in (94239, 94240):
-    E, dQ = sens_of(z)
-    keys = sorted(E)
-    sp, t, energies = build_binned(z)
-    assert np.allclose(sorted(t["binned"].keys()), keys), "grid mismatch"
-    nz = np.where(np.abs(np.asarray(dQ)) > 1e-12)[0]
-    pts = nz[np.linspace(0, len(nz) - 1, 6).astype(int)]
-    print(f"Pu-{z % 1000}/O-17")
-    print(f"{'p':>5}{'E':>9}{'sigma':>13}{'analytic':>13}{'central':>13}{'rel':>10}")
-    for i, p in enumerate(pts):
-        k = keys[p]
-        sigma_p = t["binned"][k]
-        # delta = min(0.010, 0.1 * sigma_p)
-        t["binned"][k] = sigma_p + delta
-        Qp = yield_total(sp, t, energies)
-        t["binned"][k] = sigma_p - delta
-        Qm = yield_total(sp, t, energies)
-        t["binned"][k] = sigma_p
-        cd = (Qp - Qm) / (2 * delta)
-        a = dQ[p]
+    # ============ central-difference spot-check ============
+    print("CD spot-check (n/s/g per barn, pre-RHO)")
+    for z in (94239, 94240):
+        E, dQ = sens_of(z)
+        keys = sorted(E)
+        sp, t, energies = build_binned(z)
+        assert np.allclose(sorted(t["binned"].keys()), keys), "grid mismatch"
+        nz = np.where(np.abs(np.asarray(dQ)) > 1e-12)[0]
+        pts = nz[np.linspace(0, len(nz) - 1, 6).astype(int)]
+        print(f"Pu-{z % 1000}/O-17")
         print(
-            f"{p:5d}{keys[p]:9.4f}{sigma_p * 1e3:13.3e}{a:13.5e}{cd:13.5e}{(a - cd) / cd if cd else 0:10.2e}"
+            f"{'p':>5}{'E':>9}{'sigma':>13}{'analytic':>13}{'central':>13}{'rel':>10}"
         )
+        for i, p in enumerate(pts):
+            k = keys[p]
+            sigma_p = t["binned"][k]
+            # delta = min(0.010, 0.1 * sigma_p)
+            t["binned"][k] = sigma_p + delta
+            Qp = yield_total(sp, t, energies)
+            t["binned"][k] = sigma_p - delta
+            Qm = yield_total(sp, t, energies)
+            t["binned"][k] = sigma_p
+            cd = (Qp - Qm) / (2 * delta)
+            a = dQ[p]
+            print(
+                f"{p:5d}{keys[p]:9.4f}{sigma_p * 1e3:13.3e}{a:13.5e}{cd:13.5e}{(a - cd) / cd if cd else 0:10.2e}"
+            )
 
+    FAV_T8 = {
+        (94239, 8): [
+            -7.48786211e-1,
+            -1.09384661e1,
+            -1.92204207e-1,
+            -3.92736904e-2,
+            -6.40404344e-1,
+        ],
+        (94239, 94): [
+            -5.64573169e-1,
+            -2.40524120e1,
+            -5.49305305e-2,
+            -5.29237449e-1,
+            -8.58552265e0,
+        ],
+        (94240, 8): [
+            -1.30185142e-1,
+            -1.90203857e0,
+            -3.34681682e-2,
+            -6.82687107e-3,
+            -1.11552551e-1,
+        ],
+        (94240, 94): [
+            -9.81767774e-2,
+            -4.18318319e0,
+            -9.56612732e-3,
+            -9.19899717e-2,
+            -1.49545407e0,
+        ],
+    }
+    print("\nTABLE 8  dQ/dc (RHO-scaled)")
+    for z in (94239, 94240):
+        res = Transport.beam_problem_stopping_sensitivity(
+            emitter_energies(z),
+            MATDEF,
+            num_alpha_groups=NAG,
+            min_alpha_energy=EMIN,
+            max_alpha_energy=EMAX,
+            neutron_energy_bins=NBINS,
+            an_xs_data_dir=SOURCES_DIR,
+            stopping_power_data_dir=SOURCES_DIR,
+        )
+        for elem in (94, 8):
+            # for CD
+            c0 = get_tape2_coeffs(elem, SOURCES_DIR).copy()
+            # for analytical
+            got, fav = res[elem]["dQ_dc"] * RHO, FAV_T8[(z, elem)]
+            print(f"Pu-{z % 1000} {'Pu' if elem == 94 else 'O':>2}")
+            print(
+                f"{'analytic':>17}{'fav':>14}{'rel_fav':>10}{'central':>15}{'rel_c':>10}"
+            )
+            for n in range(5):
+                fav_err = (got[n] - fav[n]) / fav[n]
 
-# FAV_T8 = {
-#     (94239, 8): [
-#         -7.48786211e-1,
-#         -1.09384661e1,
-#         -1.92204207e-1,
-#         -3.92736904e-2,
-#         -6.40404344e-1,
-#     ],
-#     (94239, 94): [
-#         -5.64573169e-1,
-#         -2.40524120e1,
-#         -5.49305305e-2,
-#         -5.29237449e-1,
-#         -8.58552265e0,
-#     ],
-#     (94240, 8): [
-#         -1.30185142e-1,
-#         -1.90203857e0,
-#         -3.34681682e-2,
-#         -6.82687107e-3,
-#         -1.11552551e-1,
-#     ],
-#     (94240, 94): [
-#         -9.81767774e-2,
-#         -4.18318319e0,
-#         -9.56612732e-3,
-#         -9.19899717e-2,
-#         -1.49545407e0,
-#     ],
-# }
-# print("\nTABLE 8  dQ/dc (RHO-scaled)")
-# for z in (94239, 94240):
-#     res = Transport.beam_problem_stopping_sensitivity(
-#         emitter_energies(z),
-#         MATDEF,
-#         num_alpha_groups=NAG,
-#         min_alpha_energy=EMIN,
-#         max_alpha_energy=EMAX,
-#         neutron_energy_bins=NBINS,
-#         an_xs_data_dir=SOURCES_DIR,
-#         stopping_power_data_dir=SOURCES_DIR,
-#     )
-#     for elem in (94, 8):
-#         # for CD
-#         c0 = get_tape2_coeffs(elem, SOURCES_DIR).copy()
-#         # for analytical
-#         got, fav = res[elem]["dQ_dc"] * RHO, FAV_T8[(z, elem)]
-#         print(f"Pu-{z % 1000} {'Pu' if elem == 94 else 'O':>2}")
-#         print(f"{'analytic':>17}{'fav':>14}{'rel_fav':>10}{'central':>15}{'rel_c':>10}")
-#         for n in range(5):
-#             fav_err = (got[n] - fav[n]) / fav[n]
-#
-#             dc = 0.001 * c0[n]
-#             cp, cm = c0.copy(), c0.copy()
-#             cp[n] += dc
-#             cm[n] -= dc
-#             sp_p, t_p, energies_p = build_binned(z, coefs_override=cp, elem=elem)
-#             sp_m, t_m, energies_m = build_binned(z, coefs_override=cm, elem=elem)
-#             Qp = yield_total(sp_p, t_p, energies_p)
-#             Qm = yield_total(sp_m, t_m, energies_m)
-#             # Q = yield_total(*build_binned(z))
-#             # print(Qp, Qm, Q)
-#             cd = (Qp - Qm) / (2 * dc) * RHO
-#             cd_err = (got[n] - cd) / cd
-#
-#             print(
-#                 f"c{n + 1}: {got[n]:13.5e} {fav[n]:13.5e} {fav_err:9.2e} {cd:14.5e} {cd_err:9.2e}"
-#             )
+                dc = 0.001 * c0[n]
+                cp, cm = c0.copy(), c0.copy()
+                cp[n] += dc
+                cm[n] -= dc
+                sp_p, t_p, energies_p = build_binned(z, coefs_override=cp, elem=elem)
+                sp_m, t_m, energies_m = build_binned(z, coefs_override=cm, elem=elem)
+                Qp = yield_total(sp_p, t_p, energies_p)
+                Qm = yield_total(sp_m, t_m, energies_m)
+                # Q = yield_total(*build_binned(z))
+                # print(Qp, Qm, Q)
+                cd = (Qp - Qm) / (2 * dc) * RHO
+                cd_err = (got[n] - cd) / cd
+
+                print(
+                    f"c{n + 1}: {got[n]:13.5e} {fav[n]:13.5e} {fav_err:9.2e} {cd:14.5e} {cd_err:9.2e}"
+                )

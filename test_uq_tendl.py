@@ -19,6 +19,7 @@ MATDEF = {94239: 8.42143e-1, 94240: 3.98484e-2, 8016: 1.17958e-1, 8017: 5.02911e
 # DONT NEED TO USE SOURCES DIR BUT WE DONT KNOW YET WHAT EXAMPLE WE DO YET
 SOURCES_DIR = "/home/philip/Documents/alphan-project/alphanso/sources_tapes"
 TENDL_DIR = "/home/philip/Documents/TENDL-2025-GNDS"
+# TENDL_DIR = "/home/philip/.local/share/alphanso/data-v1.0.0/an_xs/TENDL"
 
 
 def emitter_energies(zaid):
@@ -33,29 +34,30 @@ r = Transport.beam_problem_group_sensitivity(
     emitter_energies(ZAID_emitter), MATDEF, edges, an_xs_data_dir=TENDL_DIR
 )
 
-numer = r["sens"][8017]
+sens_obj = r["sens"][8017]  # GroupSensitivity carrying the covariance mesh
+numer = sens_obj.on_mesh(edges)  # bare per-group vector (mesh asserted)
 print("closure:", numer.sum() / r["Q_zaid"][8017])  # must be 1.0
 print("closure total:", numer.sum() / r["Q_total"])  # must be 1.0
 
-var, S = forward_rel_variance(numer, r["Q_total"], C)
+var, S = forward_rel_variance(sens_obj, r["Q_total"], C, edges)
 print("S_tilde:", S)
 print("sigma_Q/Q:", np.sqrt(var))
 
 print("\nSYNTHETIC C")
-S = r["sens"][8017] / r["Q_total"]
+S = numer / r["Q_total"]
 n = len(S)
 
 # 1. identity C -> var = sum of squares
-var_I = forward_rel_variance(r["sens"][8017], r["Q_total"], np.eye(n))[0]
+var_I = forward_rel_variance(sens_obj, r["Q_total"], np.eye(n), edges)[0]
 assert np.isclose(var_I, (S**2).sum()), (var_I, (S**2).sum())
 
 # 2. all-ones C (perfect correlation, unit var) -> var = (sum S)^2
-var_J = forward_rel_variance(r["sens"][8017], r["Q_total"], np.ones((n, n)))[0]
+var_J = forward_rel_variance(sens_obj, r["Q_total"], np.ones((n, n)), edges)[0]
 assert np.isclose(var_J, S.sum() ** 2), (var_J, S.sum() ** 2)
 
 # 3. linearity: scale C by k -> var scales by k
 k = 3.7
-var_k = forward_rel_variance(r["sens"][8017], r["Q_total"], k * np.eye(n))[0]
+var_k = forward_rel_variance(sens_obj, r["Q_total"], k * np.eye(n), edges)[0]
 assert np.isclose(var_k, k * var_I), (var_k, k * var_I)
 
 print("all pass")
@@ -74,7 +76,7 @@ for lo, hi, tag in [
 
 
 print("\nWHERE THE VARIANCE LIVES")
-S = r["sens"][8017] / r["Q_total"]
+S = numer / r["Q_total"]
 d = np.sqrt(np.diag(C))
 contrib = (S * d) ** 2  # diagonal-only variance per group
 for g in range(len(S)):
@@ -85,7 +87,7 @@ print("diag-only sigma_Q/Q:", np.sqrt(contrib.sum()))
 print("full sigma_Q/Q:", np.sqrt(var))
 
 print("\nMONTE CARLO vs SANDWICH")
-S = r["sens"][8017] / r["Q_total"]
+S = numer / r["Q_total"]
 rng = np.random.default_rng(0)
 N = 200_000
 

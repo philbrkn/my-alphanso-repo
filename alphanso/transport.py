@@ -20,8 +20,8 @@ from .sensitivity import (
     deps_dc_electronic,
     gather,
     gather_group_sigma,
-    link1_grid,
-    link1_sp_grid,
+    pointwise_jac_eps,
+    pointwise_jac_sigma,
 )
 from .utils import (
     get_composite_stopping,
@@ -198,24 +198,6 @@ class Transport(object):
             calculate_gammas=calculate_gammas,
             gamma_data_dir=gamma_data_dir,
         )
-        sens = Transport.beam_problem_xs_sensitivity(
-            energies,
-            matdef,
-            data_dir=None,
-            num_alpha_groups=num_alpha_groups,
-            min_alpha_energy=min_alpha_energy,
-            max_alpha_energy=max_alpha_energy,
-            neutron_energy_bins=neutron_energy_bins,
-            an_xs_data_dir=an_xs_data_dir,
-            stopping_power_data_dir=stopping_power_data_dir,
-        )
-        for zaid, d in sens.items():
-            for p, (E, xs, dQ) in enumerate(
-                zip(d["energies"], d["xs"], d["dQ_dsigma_hat"])
-            ):
-                if dQ != 0:
-                    print(zaid, p, E, xs, dQ)
-
         p_total = beam_results["neutron_yield"]
         total_spectrum = beam_results["neutron_spectrum"]
         neutron_energy_bins = beam_results["neutron_energy_bins"]
@@ -374,8 +356,8 @@ class Transport(object):
             np.divide(cs_edge, sp_edge, out=g_edge, where=sp_edge > 1e-30)
             # trapezoid value on each slice
             prob_grid = 0.5 * (g_edge[:-1] + g_edge[1:])
-            # valid_mask = prob_grid > -10000000
-            valid_mask = prob_grid > 0
+            valid_mask = prob_grid > -10000000
+            # valid_mask = prob_grid > 0
 
             if not np.any(valid_mask):
                 return _pack(
@@ -624,44 +606,10 @@ class Transport(object):
         return total_gamma_yield, gamma_lines
 
     @staticmethod
-    def beam_problem(
-        energies,
-        matdef,
-        data_dir=None,
-        num_alpha_groups=None,
-        min_alpha_energy=None,
-        max_alpha_energy=None,
-        neutron_energy_bins=None,
-        an_xs_data_dir=None,
-        stopping_power_data_dir=None,
-        calculate_gammas=False,
-        gamma_data_dir=None,
+    def _beam_grid(
+        num_alpha_groups, min_alpha_energy, max_alpha_energy, neutron_energy_bins
     ):
-        """
-        Calculate neutron production from alpha beam incident on thick target.
-
-        Args:
-            energies: list - [[energy_MeV, intensity], ...] pairs for incident alphas
-            matdef: dict - Target material definition {ZAID: mass_fraction}
-            data_dir: str, optional - Legacy data directory (deprecated)
-            num_alpha_groups: int, optional - Number of alpha energy groups (default: 15000)
-            min_alpha_energy: float, optional - Minimum alpha energy in MeV (default: 1e-11)
-            max_alpha_energy: float, optional - Maximum alpha energy in MeV (default: 15)
-            neutron_energy_bins: ndarray, optional - Neutron spectrum energy grid
-            an_xs_data_dir: str, optional - (\alpha,n) cross section data directory
-            stopping_power_data_dir: str, optional - Stopping power data directory
-            calculate_gammas: bool, optional - Enable gamma calculation (default: False)
-            gamma_data_dir: str, optional - Directory containing gamma cascade data
-
-        Returns:
-            dict - Results dictionary containing:
-                - neutron_yield: float - Neutron yield per incident alpha
-                - neutron_spectrum: ndarray - Normalized neutron spectrum
-                - neutron_energy_bins: ndarray - Energy bins for neutrons
-                - gamma_yield: float - Gamma yield per incident alpha (if calculate_gammas=True)
-                - gamma_lines: list - [[energy_MeV, intensity], ...] discrete gamma lines
-        """
-
+        """Fill in the standard alpha/neutron energy grids shared by every beam driver."""
         if num_alpha_groups is None:
             num_alpha_groups = 15000
         if min_alpha_energy is None:
@@ -671,10 +619,27 @@ class Transport(object):
         ebins = np.linspace(min_alpha_energy, max_alpha_energy, num_alpha_groups + 1)
         if neutron_energy_bins is None:
             neutron_energy_bins = np.linspace(15.0, 0.0, 101)
+        return ebins, neutron_energy_bins
 
+    @staticmethod
+    def _build_beam_targets(
+        matdef,
+        ebins,
+        data_dir=None,
+        an_xs_data_dir=None,
+        stopping_power_data_dir=None,
+        calculate_gammas=False,
+        gamma_data_dir=None,
+    ):
+        """Resolve material composition and per-target (alpha,n) data shared by every
+        beam driver.
+
+        Returns (mass_fractions, atom_fractions, stopping_binned, target_data_list).
+        Targets missing atomic mass, product mass, or branching data are skipped with a
+        warning. Each target dict carries a "gamma_cascades" entry (None unless
+        calculate_gammas).
+        """
         mass_fractions, atom_fractions = matdef_to_zaids(matdef)
-
-        # print("mass fractions and atom fractions", mass_fractions, atom_fractions)
 
         stopping_data_source = (
             stopping_power_data_dir if stopping_power_data_dir is not None else data_dir
@@ -686,13 +651,6 @@ class Transport(object):
 
         stopping_power = get_composite_stopping(mass_fractions, stopping_data_source)
         stopping_binned = rebin_xs(stopping_power, ebins, extrapolate=True)
-
-        total_spectrum = np.zeros(len(neutron_energy_bins) - 1)
-        p_total = 0
-
-        if calculate_gammas:
-            total_gamma_yield = 0.0
-            total_gamma_lines = defaultdict(float)
 
         target_data_list = []
         for zaid, afrac in atom_fractions.items():
@@ -756,38 +714,136 @@ class Transport(object):
                 }
             )
 
+        return mass_fractions, atom_fractions, stopping_binned, target_data_list
+
+    @staticmethod
+    def _valid_levels(e, t_data):
+        """Product levels open at incident alpha energy `e` for this target.
+
+        Returns the list of open level energies, or None if `e` is below the cross
+        section table or no level is open.
+        """
+        if e < min(t_data["energy_keys"]):
+            return None
+        valid_levels = []
+        for level_energy in t_data["level_energies"]:
+            q_eff = t_data["q_value"] - level_energy
+            if q_eff < 0:
+                threshold = (
+                    -q_eff
+                    * (ANEUT_MASS + t_data["product_mass"])
+                    / t_data["target_mass_amu"]
+                )
+            else:
+                threshold = 0
+            if e >= threshold and 0 <= level_energy < 50:
+                valid_levels.append(level_energy)
+        return valid_levels or None
+
+    @staticmethod
+    def _dispatch_beam(energies, target_data_list, worker):
+        """Run `worker(e, intensity, t_data)` over every (beam line, target) pair in a
+        thread pool and return the non-None results."""
+        futures = []
+        with ThreadPoolExecutor() as pool:
+            for e_i_pair in energies:
+                e, intensity = e_i_pair[0], e_i_pair[1]
+                if intensity == 0:
+                    continue
+                for t_data in target_data_list:
+                    futures.append(pool.submit(worker, e, intensity, t_data))
+        return [r for r in (f.result() for f in futures) if r is not None]
+
+    @staticmethod
+    def _sensitivity_grid(e, t_data, neutron_energy_bins, stopping_binned):
+        """Run the slowing-down integrator for one (beam line, target) and return the
+        quadrature grid the sensitivity Jacobians need, plus the neutron yield.
+
+        Returns (grid, yield) with grid_weights populated, or None if no product level
+        is open at `e`. This is the shared body of every sensitivity worker; each
+        driver only differs in the Jacobian/gather it then applies to `grid`.
+        """
+        valid_levels = Transport._valid_levels(e, t_data)
+        if valid_levels is None:
+            return None
+        p, _, _, _, grid = Transport._integrate_over_ebins(
+            e,
+            neutron_energy_bins,
+            t_data["an_xs_binned"],
+            stopping_binned,
+            t_data["branching_data"],
+            valid_levels,
+            t_data["q_value"],
+            t_data["product_mass"],
+            t_data["target_mass_amu"],
+            t_data["energy_keys"],
+            quadrature="trapezoid",
+            return_grid_weights=True,
+        )
+        return grid, p
+
+    @staticmethod
+    def beam_problem(
+        energies,
+        matdef,
+        data_dir=None,
+        num_alpha_groups=None,
+        min_alpha_energy=None,
+        max_alpha_energy=None,
+        neutron_energy_bins=None,
+        an_xs_data_dir=None,
+        stopping_power_data_dir=None,
+        calculate_gammas=False,
+        gamma_data_dir=None,
+    ):
+        """
+        Calculate neutron production from alpha beam incident on thick target.
+
+        Args:
+            energies: list - [[energy_MeV, intensity], ...] pairs for incident alphas
+            matdef: dict - Target material definition {ZAID: mass_fraction}
+            data_dir: str, optional - Legacy data directory (deprecated)
+            num_alpha_groups: int, optional - Number of alpha energy groups (default: 15000)
+            min_alpha_energy: float, optional - Minimum alpha energy in MeV (default: 1e-11)
+            max_alpha_energy: float, optional - Maximum alpha energy in MeV (default: 15)
+            neutron_energy_bins: ndarray, optional - Neutron spectrum energy grid
+            an_xs_data_dir: str, optional - (\alpha,n) cross section data directory
+            stopping_power_data_dir: str, optional - Stopping power data directory
+            calculate_gammas: bool, optional - Enable gamma calculation (default: False)
+            gamma_data_dir: str, optional - Directory containing gamma cascade data
+
+        Returns:
+            dict - Results dictionary containing:
+                - neutron_yield: float - Neutron yield per incident alpha
+                - neutron_spectrum: ndarray - Normalized neutron spectrum
+                - neutron_energy_bins: ndarray - Energy bins for neutrons
+                - gamma_yield: float - Gamma yield per incident alpha (if calculate_gammas=True)
+                - gamma_lines: list - [[energy_MeV, intensity], ...] discrete gamma lines
+        """
+
+        ebins, neutron_energy_bins = Transport._beam_grid(
+            num_alpha_groups, min_alpha_energy, max_alpha_energy, neutron_energy_bins
+        )
+        _, _, stopping_binned, target_data_list = Transport._build_beam_targets(
+            matdef,
+            ebins,
+            data_dir=data_dir,
+            an_xs_data_dir=an_xs_data_dir,
+            stopping_power_data_dir=stopping_power_data_dir,
+            calculate_gammas=calculate_gammas,
+            gamma_data_dir=gamma_data_dir,
+        )
+
+        total_spectrum = np.zeros(len(neutron_energy_bins) - 1)
+        p_total = 0
+
+        if calculate_gammas:
+            total_gamma_yield = 0.0
+            total_gamma_lines = defaultdict(float)
+
         def _worker(e, intensity, t_data):
-            min_xs_energy = min(t_data["energy_keys"])
-            if e < min_xs_energy:
-                return None
-
-            energy_keys = t_data["energy_keys"]
-            alpha_energy_index = np.searchsorted(energy_keys, e, side="right") - 1
-            if alpha_energy_index < 0:
-                alpha_energy_index = 0
-            if alpha_energy_index >= len(energy_keys):
-                alpha_energy_index = len(energy_keys) - 1
-
-            closest_energy = energy_keys[alpha_energy_index]
-            f_branching = np.array(t_data["branching_data"][closest_energy])
-
-            valid_levels = []
-            valid_bf_columns = []
-            for level_idx, level_energy in enumerate(t_data["level_energies"]):
-                q_eff = t_data["q_value"] - level_energy
-                if q_eff < 0:
-                    threshold = (
-                        -q_eff
-                        * (ANEUT_MASS + t_data["product_mass"])
-                        / t_data["target_mass_amu"]
-                    )
-                else:
-                    threshold = 0
-                if e >= threshold and level_energy >= 0 and level_energy < 50:
-                    valid_levels.append(level_energy)
-                    valid_bf_columns.append(level_idx)
-
-            if not valid_levels:
+            valid_levels = Transport._valid_levels(e, t_data)
+            if valid_levels is None:
                 return None
 
             scale = t_data["afrac"] * intensity
@@ -814,20 +870,7 @@ class Transport(object):
                 ),
             }
 
-        futures = []
-        with ThreadPoolExecutor() as pool:
-            for e_i_pair in energies:
-                e = e_i_pair[0]
-                intensity = e_i_pair[1]
-                if intensity == 0:
-                    continue
-                for t_data in target_data_list:
-                    futures.append(pool.submit(_worker, e, intensity, t_data))
-
-        for future in futures:
-            result = future.result()
-            if result is None:
-                continue
+        for result in Transport._dispatch_beam(energies, target_data_list, _worker):
             p_total += result["p"]
             total_spectrum += result["spectrum"]
             if calculate_gammas:
@@ -873,121 +916,32 @@ class Transport(object):
         Differentiation is w.r.t. the BINNED table (an_xs_binned on `ebins`),
         which is what the integrator sees.
         """
-        if num_alpha_groups is None:
-            num_alpha_groups = 15000
-        if min_alpha_energy is None:
-            min_alpha_energy = 1e-11
-        if max_alpha_energy is None:
-            max_alpha_energy = 15
-        ebins = np.linspace(min_alpha_energy, max_alpha_energy, num_alpha_groups + 1)
-        if neutron_energy_bins is None:
-            neutron_energy_bins = np.linspace(15.0, 0.0, 101)
-
-        mass_fractions, atom_fractions = matdef_to_zaids(matdef)
-        # print(f"mass fractions {mass_fractions}, atom_fractions {atom_fractions}")
-
-        stopping_data_source = (
-            stopping_power_data_dir if stopping_power_data_dir is not None else data_dir
+        ebins, neutron_energy_bins = Transport._beam_grid(
+            num_alpha_groups, min_alpha_energy, max_alpha_energy, neutron_energy_bins
         )
-        an_xs_data_source = an_xs_data_dir if an_xs_data_dir is not None else data_dir
+        _, _, stopping_binned, target_data_list = Transport._build_beam_targets(
+            matdef,
+            ebins,
+            data_dir=data_dir,
+            an_xs_data_dir=an_xs_data_dir,
+            stopping_power_data_dir=stopping_power_data_dir,
+        )
 
-        stopping_power = get_composite_stopping(mass_fractions, stopping_data_source)
-        stopping_binned = rebin_xs(stopping_power, ebins, extrapolate=True)
-
-        # ---- identical target setup (no gamma) ----
-        target_data_list = []
-        for zaid, afrac in atom_fractions.items():
-            an_xs_data = get_an_xs(zaid, an_xs_data_source)
-            if an_xs_data is None:
-                continue
-            an_xs_binned = rebin_xs(an_xs_data, ebins)
-            target_mass_amu = atomic_data.get_atomic_mass(zaid)
-            if target_mass_amu is None:
-                continue
-            z = zaid // 1000
-            a = zaid % 1000
-            product_zaid = (z + 2) * 1000 + (a + 3)
-            product_mass = atomic_data.get_atomic_mass(product_zaid)
-            if product_mass is None:
-                continue
-            q_value, level_energies, branching_data = get_branching_info(
-                zaid, an_xs_data_source
-            )
-            if (
-                q_value is None
-                or level_energies is None
-                or branching_data is None
-                or len(level_energies) == 0
-            ):
-                continue
-            target_data_list.append(
-                {
-                    "zaid": zaid,
-                    "afrac": afrac,
-                    "an_xs_binned": an_xs_binned,
-                    "target_mass_amu": target_mass_amu,
-                    "product_mass": product_mass,
-                    "q_value": q_value,
-                    "level_energies": level_energies,
-                    "branching_data": branching_data,
-                    "energy_keys": sorted(branching_data.keys()),
-                }
-            )
-
-        # ---- worker: same filter, returns sensitivity vector ----
+        # ---- worker: dQ/dsigma on the cross-section grid ----
         def _worker(e, intensity, t_data):
-            if e < min(t_data["energy_keys"]):
-                return None
-            valid_levels = []
-            for level_energy in t_data["level_energies"]:
-                q_eff = t_data["q_value"] - level_energy
-                if q_eff < 0:
-                    threshold = (
-                        -q_eff
-                        * (ANEUT_MASS + t_data["product_mass"])
-                        / t_data["target_mass_amu"]
-                    )
-                else:
-                    threshold = 0
-                if e >= threshold and 0 <= level_energy < 50:
-                    valid_levels.append(level_energy)
-            if not valid_levels:
-                return None
-
-            scale = t_data["afrac"] * intensity
-            _, _, _, _, grid = Transport._integrate_over_ebins(
-                e,
-                neutron_energy_bins,
-                t_data["an_xs_binned"],
-                stopping_binned,
-                t_data["branching_data"],
-                valid_levels,
-                t_data["q_value"],
-                t_data["product_mass"],
-                t_data["target_mass_amu"],
-                t_data["energy_keys"],
-                quadrature="trapezoid",
-                return_grid_weights=True,
+            res = Transport._sensitivity_grid(
+                e, t_data, neutron_energy_bins, stopping_binned
             )
-            g1 = link1_grid(grid)
-            sens = gather(grid, g1) * scale  # labeled, carries ee_cs
+            if res is None:
+                return None
+            grid, _ = res
+            g1 = pointwise_jac_sigma(grid)
+            sens = gather(grid, g1) * (t_data["afrac"] * intensity)  # carries ee_cs
             return {"zaid": t_data["zaid"], "sens": sens}
 
         # ---- reduce: sum per target ZAID over all lines ----
         accum = {}  # zaid -> summed Sensitivity (grid check happens on each +=)
-        futures = []
-        with ThreadPoolExecutor() as pool:
-            for e_i_pair in energies:
-                e, intensity = e_i_pair[0], e_i_pair[1]
-                if intensity == 0:
-                    continue
-                for t_data in target_data_list:
-                    futures.append(pool.submit(_worker, e, intensity, t_data))
-
-        for future in futures:
-            r = future.result()
-            if r is None:
-                continue
+        for r in Transport._dispatch_beam(energies, target_data_list, _worker):
             zaid = r["zaid"]
             accum[zaid] = r["sens"] if zaid not in accum else accum[zaid] + r["sens"]
 
@@ -1024,66 +978,18 @@ class Transport(object):
         """dQ/dc_{j,1..5} per stopping ELEMENT j (Eqs 38 + 68-72; Favorite Table 8).
         Returns {Z: {'afrac': N_j/N, 'dQ_dc': array([c1..c5])}} in native units;
         multiply by RHO to compare to Favorite. Call per emitter to match table rows."""
-        if num_alpha_groups is None:
-            num_alpha_groups = 15000
-        if min_alpha_energy is None:
-            min_alpha_energy = 1e-11
-        if max_alpha_energy is None:
-            max_alpha_energy = 15
-        ebins = np.linspace(min_alpha_energy, max_alpha_energy, num_alpha_groups + 1)
-        if neutron_energy_bins is None:
-            neutron_energy_bins = np.linspace(15.0, 0.0, 101)
-
-        mass_fractions, atom_fractions = matdef_to_zaids(matdef)
-        # print(f"mass fractions {mass_fractions}, atom_fractions {atom_fractions}")
-
-        stopping_data_source = (
-            stopping_power_data_dir if stopping_power_data_dir is not None else data_dir
+        ebins, neutron_energy_bins = Transport._beam_grid(
+            num_alpha_groups, min_alpha_energy, max_alpha_energy, neutron_energy_bins
         )
-        an_xs_data_source = an_xs_data_dir if an_xs_data_dir is not None else data_dir
-
-        stopping_power = get_composite_stopping(mass_fractions, stopping_data_source)
-        stopping_binned = rebin_xs(stopping_power, ebins, extrapolate=True)
-
-        # ---- identical target setup (no gamma) ----
-        target_data_list = []
-        for zaid, afrac in atom_fractions.items():
-            an_xs_data = get_an_xs(zaid, an_xs_data_source)
-            if an_xs_data is None:
-                continue
-            an_xs_binned = rebin_xs(an_xs_data, ebins)
-            target_mass_amu = atomic_data.get_atomic_mass(zaid)
-            if target_mass_amu is None:
-                continue
-            z = zaid // 1000
-            a = zaid % 1000
-            product_zaid = (z + 2) * 1000 + (a + 3)
-            product_mass = atomic_data.get_atomic_mass(product_zaid)
-            if product_mass is None:
-                continue
-            q_value, level_energies, branching_data = get_branching_info(
-                zaid, an_xs_data_source
+        _, atom_fractions, stopping_binned, target_data_list = (
+            Transport._build_beam_targets(
+                matdef,
+                ebins,
+                data_dir=data_dir,
+                an_xs_data_dir=an_xs_data_dir,
+                stopping_power_data_dir=stopping_power_data_dir,
             )
-            if (
-                q_value is None
-                or level_energies is None
-                or branching_data is None
-                or len(level_energies) == 0
-            ):
-                continue
-            target_data_list.append(
-                {
-                    "zaid": zaid,
-                    "afrac": afrac,
-                    "an_xs_binned": an_xs_binned,
-                    "target_mass_amu": target_mass_amu,
-                    "product_mass": product_mass,
-                    "q_value": q_value,
-                    "level_energies": level_energies,
-                    "branching_data": branching_data,
-                    "energy_keys": sorted(branching_data.keys()),
-                }
-            )
+        )
         # elemental atom fractions (c's are per element; electronic partials
         # are isotope independent, so isotopic fractions just sum)
         elem_afrac = {}
@@ -1091,62 +997,22 @@ class Transport(object):
             z = zaid // 1000
             elem_afrac[z] = elem_afrac.get(z, 0.0) + af
 
+        # ---- worker: dQ/deps on the stopping-power grid ----
         def _worker(e, intensity, t_data):
-            if e < min(t_data["energy_keys"]):
-                return None
-            valid_levels = []
-            for level_energy in t_data["level_energies"]:
-                q_eff = t_data["q_value"] - level_energy
-                threshold = (
-                    (
-                        -q_eff
-                        * (ANEUT_MASS + t_data["product_mass"])
-                        / t_data["target_mass_amu"]
-                    )
-                    if q_eff < 0
-                    else 0
-                )
-                if e >= threshold and 0 <= level_energy < 50:
-                    valid_levels.append(level_energy)
-            if not valid_levels:
-                return None
-            scale = t_data["afrac"] * intensity
-            _, _, _, _, grid = Transport._integrate_over_ebins(
-                e,
-                neutron_energy_bins,
-                t_data["an_xs_binned"],
-                stopping_binned,
-                t_data["branching_data"],
-                valid_levels,
-                t_data["q_value"],
-                t_data["product_mass"],
-                t_data["target_mass_amu"],
-                t_data["energy_keys"],
-                quadrature="trapezoid",
-                return_grid_weights=True,
+            res = Transport._sensitivity_grid(
+                e, t_data, neutron_energy_bins, stopping_binned
             )
-            g1 = link1_sp_grid(grid)
-            return {
-                "zaid": t_data["zaid"],
-                "sens": gather(grid, g1, table="sp") * scale,  # labeled, carries ee_sp
-            }
+            if res is None:
+                return None
+            grid, _ = res
+            g1 = pointwise_jac_eps(grid)
+            sens = gather(grid, g1, table="sp") * (t_data["afrac"] * intensity)
+            return {"zaid": t_data["zaid"], "sens": sens}  # carries ee_sp
 
         # reduce: ONE composite Sensitivity, summed over all lines and all
         # targets (each += checks the grids match instead of assuming it).
         comp = None
-        futures = []
-        with ThreadPoolExecutor() as pool:
-            for e_i_pair in energies:
-                e, intensity = e_i_pair[0], e_i_pair[1]
-                if intensity == 0:
-                    continue
-                for t_data in target_data_list:
-                    futures.append(pool.submit(_worker, e, intensity, t_data))
-
-        for future in futures:
-            r = future.result()
-            if r is None:
-                continue
+        for r in Transport._dispatch_beam(energies, target_data_list, _worker):
             comp = r["sens"] if comp is None else comp + r["sens"]
 
         if comp is None:
@@ -1197,132 +1063,50 @@ class Transport(object):
         stopping_power_data_dir=None,
     ):
         """
-        dQ/dsigma_hat for each target's (alpha,n) cross-section table.
-        Returns dict keyed by target ZAID:
-            { zaid: {'energies': ee_cs, 'xs': cx_cs, 'dQ_dsigma_hat': vector} }
-        Differentiation is w.r.t. the BINNED table (an_xs_binned on `ebins`),
-        which is what the integrator sees.
+        Group-wise dQ/dsigma_hat, collapsed onto the covariance mesh `cov_edges_MeV`.
+
+        Returns:
+            {
+                "sens":    {zaid: ndarray of dQ/dsigma per covariance group},
+                "Q_zaid":  {zaid: neutron yield from that target},
+                "Q_total": float total neutron yield,
+            }
+        Differentiation is w.r.t. the BINNED table (an_xs_binned on `ebins`); the
+        per-node sensitivities are gathered into groups by `gather_group_sigma`.
         """
-        if num_alpha_groups is None:
-            num_alpha_groups = 15000
-        if min_alpha_energy is None:
-            min_alpha_energy = 1e-11
-        if max_alpha_energy is None:
-            max_alpha_energy = 15
-        ebins = np.linspace(min_alpha_energy, max_alpha_energy, num_alpha_groups + 1)
-        if neutron_energy_bins is None:
-            neutron_energy_bins = np.linspace(15.0, 0.0, 101)
-
-        mass_fractions, atom_fractions = matdef_to_zaids(matdef)
-        # print(f"mass fractions {mass_fractions}, atom_fractions {atom_fractions}")
-
-        stopping_data_source = (
-            stopping_power_data_dir if stopping_power_data_dir is not None else data_dir
+        ebins, neutron_energy_bins = Transport._beam_grid(
+            num_alpha_groups, min_alpha_energy, max_alpha_energy, neutron_energy_bins
         )
-        an_xs_data_source = an_xs_data_dir if an_xs_data_dir is not None else data_dir
+        _, _, stopping_binned, target_data_list = Transport._build_beam_targets(
+            matdef,
+            ebins,
+            data_dir=data_dir,
+            an_xs_data_dir=an_xs_data_dir,
+            stopping_power_data_dir=stopping_power_data_dir,
+        )
 
-        stopping_power = get_composite_stopping(mass_fractions, stopping_data_source)
-        stopping_binned = rebin_xs(stopping_power, ebins, extrapolate=True)
-
-        # ---- identical target setup (no gamma) ----
-        target_data_list = []
-        for zaid, afrac in atom_fractions.items():
-            an_xs_data = get_an_xs(zaid, an_xs_data_source)
-            if an_xs_data is None:
-                continue
-            an_xs_binned = rebin_xs(an_xs_data, ebins)
-            target_mass_amu = atomic_data.get_atomic_mass(zaid)
-            if target_mass_amu is None:
-                continue
-            z = zaid // 1000
-            a = zaid % 1000
-            product_zaid = (z + 2) * 1000 + (a + 3)
-            product_mass = atomic_data.get_atomic_mass(product_zaid)
-            if product_mass is None:
-                continue
-            q_value, level_energies, branching_data = get_branching_info(
-                zaid, an_xs_data_source
-            )
-            if (
-                q_value is None
-                or level_energies is None
-                or branching_data is None
-                or len(level_energies) == 0
-            ):
-                continue
-            target_data_list.append(
-                {
-                    "zaid": zaid,
-                    "afrac": afrac,
-                    "an_xs_binned": an_xs_binned,
-                    "target_mass_amu": target_mass_amu,
-                    "product_mass": product_mass,
-                    "q_value": q_value,
-                    "level_energies": level_energies,
-                    "branching_data": branching_data,
-                    "energy_keys": sorted(branching_data.keys()),
-                }
-            )
-
-        # ---- worker: same filter, returns sensitivity vector ----
+        # ---- worker: dQ/dsigma collapsed onto the covariance groups ----
         def _worker(e, intensity, t_data):
-            if e < min(t_data["energy_keys"]):
-                return None
-            valid_levels = []
-            for level_energy in t_data["level_energies"]:
-                q_eff = t_data["q_value"] - level_energy
-                if q_eff < 0:
-                    threshold = (
-                        -q_eff
-                        * (ANEUT_MASS + t_data["product_mass"])
-                        / t_data["target_mass_amu"]
-                    )
-                else:
-                    threshold = 0
-                if e >= threshold and 0 <= level_energy < 50:
-                    valid_levels.append(level_energy)
-            if not valid_levels:
-                return None
-
-            scale = t_data["afrac"] * intensity
-            p, _, _, _, grid = Transport._integrate_over_ebins(
-                e,
-                neutron_energy_bins,
-                t_data["an_xs_binned"],
-                stopping_binned,
-                t_data["branching_data"],
-                valid_levels,
-                t_data["q_value"],
-                t_data["product_mass"],
-                t_data["target_mass_amu"],
-                t_data["energy_keys"],
-                quadrature="trapezoid",
-                return_grid_weights=True,
+            res = Transport._sensitivity_grid(
+                e, t_data, neutron_energy_bins, stopping_binned
             )
-            g1 = link1_grid(grid)
-            # sens = gather(grid, g1) * scale  # labeled, carries ee_cs
+            if res is None:
+                return None
+            grid, p = res
+            scale = t_data["afrac"] * intensity
+            g1 = pointwise_jac_sigma(grid)
             sens = gather_group_sigma(grid, g1, cov_edges_MeV) * scale
             return {"zaid": t_data["zaid"], "sens": sens, "p": p * scale}
 
-        # ---- reduce: sum per target ZAID over all lines ----
-        accum = {}  # zaid -> summed Sensitivity (grid check happens on each +=)
-        futures = []
-        with ThreadPoolExecutor() as pool:
-            for e_i_pair in energies:
-                e, intensity = e_i_pair[0], e_i_pair[1]
-                if intensity == 0:
-                    continue
-                for t_data in target_data_list:
-                    futures.append(pool.submit(_worker, e, intensity, t_data))
-
+        # ---- reduce: sum per target ZAID over all lines (each += grid-checks) ----
         sens_acc, q_acc = {}, {}
-        for future in futures:
-            r = future.result()
-            if r is None:
-                continue
+        for r in Transport._dispatch_beam(energies, target_data_list, _worker):
             z = r["zaid"]
             sens_acc[z] = r["sens"] if z not in sens_acc else sens_acc[z] + r["sens"]
             q_acc[z] = r["p"] if z not in q_acc else q_acc[z] + r["p"]
+        # Hand back the labeled GroupSensitivity objects (each carries the covariance
+        # mesh); the caller unwraps with .on_mesh(C_edges) at the sandwich product so
+        # the sensitivity and C can never be silently paired on different meshes.
         return {"sens": sens_acc, "Q_zaid": q_acc, "Q_total": sum(q_acc.values())}
 
     @staticmethod
@@ -1419,24 +1203,6 @@ class Transport(object):
             calculate_gammas=calculate_gammas,
             gamma_data_dir=gamma_data_dir,
         )
-        sens = Transport.beam_problem_xs_sensitivity(
-            energies,
-            matdef,
-            data_dir=None,
-            num_alpha_groups=num_alpha_groups,
-            min_alpha_energy=min_alpha_energy,
-            max_alpha_energy=max_alpha_energy,
-            neutron_energy_bins=neutron_energy_bins,
-            an_xs_data_dir=an_xs_data_dir,
-            stopping_power_data_dir=stopping_power_data_dir,
-        )
-        for zaid, d in sens.items():
-            for p, (E, xs, dQ) in enumerate(
-                zip(d["energies"], d["xs"], d["dQ_dsigma_hat"])
-            ):
-                if dQ != 0:
-                    print(zaid, p, E, xs, dQ)
-
         p_total_an = beam_results["neutron_yield"]
         spectrum_an = beam_results["neutron_spectrum"]
         neutron_energy_bins = beam_results["neutron_energy_bins"]
